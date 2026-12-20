@@ -223,14 +223,16 @@ def run(backend, once=False, interactive=None, notice=None):
         return 1
     finally:
         try:
-            backend.close()
-        except Exception:
-            # Die Terminalbereinigung ist wichtiger als ein Cleanup-Fehler.
-            pass
-        if terminal is not None:
-            terminal.close()
-        sys.stdout.write("\033[?25h\n")
-        sys.stdout.flush()
+            try:
+                backend.close()
+            except Exception:
+                # Die Terminalbereinigung ist wichtiger als ein Cleanup-Fehler.
+                pass
+        finally:
+            if terminal is not None:
+                terminal.close()
+            sys.stdout.write("\033[?25h\n")
+            sys.stdout.flush()
 
 
 def run_monitor(name, url, once=False):
