@@ -303,10 +303,9 @@ def main(argv=None):
             parser.exit(1, f"llm-top: {error}\n")
     try:
         name = detect_backend(args.url) if args.backend == "auto" else args.backend
-        backend = make_backend(name, args.url)
     except (RuntimeError, ValueError) as error:
         parser.exit(1, f"llm-top: {error}\n")
-    return run(backend, once=args.once)
+    return run_monitor(name, args.url, once=args.once)
 
 
 if __name__ == "__main__":
