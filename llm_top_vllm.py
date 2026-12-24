@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
-"""vLLM-Backend für llm-top.
+"""vLLM backend for llm-top.
 
-Die Werte kommen ausschließlich aus der öffentlichen Prometheus-Schnittstelle
-`/metrics`. vLLM stellt dort keine Request- oder Slot-IDs bereit; die Anzeige
-bleibt daher aggregiert.
+Values come exclusively from the public Prometheus `/metrics` endpoint. vLLM
+does not provide request or slot IDs there, so the display remains aggregated.
 """
 import json
 import os
@@ -21,10 +20,10 @@ from llm_top_common import cached_price_of, control_hint, eur, price_of, short, 
 DEFAULT_URL = os.environ.get("VLLM_URL", "http://127.0.0.1:8000")
 POLL_INTERVAL = 0.5
 RATE_WINDOW = 3.0
-W = 63  # kompakte Tabellenbreite
+W = 63  # compact table width
 
-# Nur diese Metriken werden für die Gruppenbildung benötigt. Histogramm-Buckets
-# und _created-Messwerte werden durch die exakten Namen ausgeschlossen.
+# Only these metrics are needed for grouping. Histogram buckets and _created
+# measurements are excluded by their exact names.
 METRIC_NAMES = {
     "vllm:prompt_tokens_total",
     "vllm:prompt_tokens_cached_total",
@@ -52,7 +51,7 @@ def _label_value(value):
 
 
 def parse_metrics(text):
-    """Prometheus-Text in {(name, sortierte Labels): Wert} umwandeln."""
+    """Convert Prometheus text to {(name, sorted labels): value}."""
     samples = {}
     for line in text.splitlines():
         if not line or line.startswith("#"):
@@ -77,7 +76,7 @@ def _group(labels):
 
 
 def metric_groups(samples):
-    """Alle relevanten (Modell, Engine)-Gruppen, sortiert."""
+    """Return all relevant (model, engine) groups, sorted."""
     groups = set()
     for (name, raw_labels), _ in samples.items():
         if name not in METRIC_NAMES:
@@ -89,7 +88,7 @@ def metric_groups(samples):
 
 
 def metric_sum(samples, name, group=None):
-    """Summe über alle zusätzlichen Labels einer Metric."""
+    """Sum all additional labels of a metric."""
     total = 0.0
     found = False
     for (metric, raw_labels), value in samples.items():
@@ -117,7 +116,7 @@ COUNTER_METRICS = {
 
 
 def process_start(samples):
-    """Serverstart aus dem Prozess-Metric; ohne ihn keine sicheres Delta."""
+    """Read the server start from the process metric; without it, deltas are unsafe."""
     for (name, labels), value in samples.items():
         if name == "process_start_time_seconds" and not labels:
             return value
@@ -125,7 +124,7 @@ def process_start(samples):
 
 
 def counter_snapshot(samples, now, start=None):
-    """Nur die für Kosten nötigen aggregated Counter als persistierbaren Snapshot."""
+    """Store only the aggregated counters needed for cost as a snapshot."""
     counters = []
     for group in metric_groups(samples):
         values = {}
@@ -212,7 +211,7 @@ def _snapshot_groups(snapshot):
 
 
 def _counter_delta(before, after, key, required=True):
-    """Einen nichtnegativen Counter-Delta liefern; None bedeutet unbekannt."""
+    """Return a non-negative counter delta; None means unknown."""
     old = before.get(key)
     new = after.get(key)
     if old is None and new is None:
@@ -235,11 +234,11 @@ def _add_history_usage(history, usage, model, date=None):
 
 
 class UsageTracker:
-    """Persistente vLLM-Deltas für Heute und die verfügbare PGX-Historie.
+    """Persist vLLM deltas for today and the available PGX history.
 
-    Ein erster Snapshot ist nur eine Baseline. Erst zwei Snapshots desselben
-    Serverstarts liefern einen Delta. Dadurch werden weder alte Serverzähler
-    noch ein Neustart als neue lokale Nutzung erfunden.
+    The first snapshot is only a baseline. Two snapshots from the same server
+    start are needed for a delta, so old server counters and restarts are never
+    invented as new local usage.
     """
 
     def __init__(self, state=None):
@@ -257,8 +256,8 @@ class UsageTracker:
             common.save_state("vllm-history", self.state)
             self.save_error = None
         except OSError as error:
-            # Eine nicht schreibbare State-Datei darf die Live-Anzeige nicht
-            # zum Fehler machen; die Werte bleiben im Speicher verfügbar.
+            # An unwritable state file must not break the live view; the values
+            # remain available in memory.
             self.save_error = str(error)
         self._last_save = now
 
@@ -290,8 +289,8 @@ class UsageTracker:
                 key: _counter_delta(previous, current, key, required=key != "cached")
                 for key in COUNTER_METRICS
             }
-            # Ein negativer Zähler oder eine neu fehlende Metrik macht das
-            # ganze Gruppen-Delta unsicher; kein Teil davon wird geschätzt.
+            # A negative counter or a newly missing metric makes the whole
+            # group delta uncertain; no part of it is estimated.
             if any(value is None for value in deltas.values()):
                 if any(
                     key in previous and key in current
@@ -336,15 +335,15 @@ class UsageTracker:
             self._mark_day_gap(date)
 
     def add(self, samples, now=None, server_start=None):
-        """Einen Metrikstand verarbeiten und das Snapshot persistent machen."""
+        """Process a metric snapshot and persist it."""
         now = time.time() if now is None else now
         start = process_start(samples) if server_start is None else server_start
         current = counter_snapshot(samples, now, start)
         new_date = time.strftime("%Y-%m-%d", time.localtime(now))
         if not current["counters"]:
-            # Ohne vollständige Counter ist auch das nächste Delta unsicher.
-            # Den alten Snapshot daher nicht als Fortsetzung verwenden und
-            # diese Unsicherheit auch persistent machen.
+            # Without complete counters, the next delta is also uncertain.
+            # Do not use the old snapshot as a continuation, and persist this
+            # uncertainty as well.
             if self.previous is not None or self.state["coverage"]["snapshots"]:
                 self.state["coverage"]["incomplete"] += 1
                 self._mark_day_gap(new_date)
@@ -370,8 +369,8 @@ class UsageTracker:
                 "%Y-%m-%d", time.localtime(previous["ts"])
             )
         if not valid_previous:
-            # Der erste Snapshot ist nur eine Baseline. Ohne ihn lassen sich
-            # weder Serverstart- noch Mitternachtswerte rekonstruieren.
+            # The first snapshot is only a baseline. Without it, neither server
+            # start nor midnight values can be reconstructed.
             if previous is not None:
                 coverage["incomplete"] += 1
             coverage["baselines"] += 1
@@ -385,9 +384,9 @@ class UsageTracker:
             if old_date == new_date:
                 self._record_deltas(previous, current, new_date)
             else:
-                # Die Gesamt- und Modellsumme enthält nur den beobachteten
-                # Delta. Für den Tag ist die Aufteilung vor/nach Mitternacht
-                # jedoch unbekannt und wird deshalb nicht geschätzt.
+                # The total and model sums contain only the observed delta.
+                # The split before/after midnight for the day is unknown and
+                # is therefore not estimated.
                 self._record_deltas(previous, current)
                 coverage["boundaries"] += 1
                 self._mark_day_gap(old_date)
@@ -401,7 +400,7 @@ class UsageTracker:
                 coverage["restarts"] += 1
             else:
                 coverage["incomplete"] += 1
-            # Auch die nicht zuordenbare Zeit kann Heute unvollständig machen.
+            # Unassignable time can also make today incomplete.
             self._mark_day_gap(new_date)
         self.previous = current
         self.state["last_snapshot"] = current
@@ -429,7 +428,7 @@ def spec_acceptance(samples, group):
 
 
 def completed_stats(samples, group):
-    """Aggregierte Histogramm-Werte abgeschlossener Requests."""
+    """Aggregate histogram values for completed requests."""
     count = metric_sum(samples, "vllm:request_success_total", group)
     prompt = metric_sum(samples, "vllm:request_prompt_tokens_sum", group)
     generation = metric_sum(samples, "vllm:request_generation_tokens_sum", group)
@@ -453,7 +452,7 @@ def completed_stats(samples, group):
 
 
 class RateTracker:
-    """Gleitende Counter-Deltas über etwa drei Sekunden."""
+    """Compute rolling counter deltas over roughly three seconds."""
 
     def __init__(self):
         self.history = deque()
@@ -535,7 +534,7 @@ class Monitor:
     def poll(self):
         samples = parse_metrics(self.fetch("/metrics"))
         if not samples:
-            raise ValueError("keine lesbaren Prometheus-Samples")
+            raise ValueError("no readable Prometheus samples")
         self.samples = samples
         self.tracker.add(samples, time.monotonic())
         self.usage.add(samples, time.time())
@@ -570,14 +569,14 @@ def _rate_cell(value, pending=False):
     return f"{value:.1f}" if value < 1000 else f"{value:.0f}"
 
 
-def render(monitor, notice=None):
+def render(monitor, notice=None, plain=False):
     models = monitor.models or sorted({group[0] for group in monitor.groups()})
     title = ", ".join(models) if models else "vLLM"
     lines = system_header(title)
     version = f"vLLM {monitor.version}" if monitor.version else ""
     load = f"Load {monitor.load}" if monitor.load is not None else ""
     details = " · ".join(
-        part for part in (version, load, "aggregierte /metrics-Werte") if part
+        part for part in (version, load, "aggregated /metrics values") if part
     )
     lines.append(f"{DIM}{monitor.url}{RST}")
     lines.append(f"{DIM}{details}{RST}")
@@ -587,20 +586,20 @@ def render(monitor, notice=None):
         lines.append(f"{YEL}{notice}{RST}")
     lines.append("")
 
-    # Die Ollama-Historie wird für beide Backend-Ansichten gemeinsam gelesen.
-    # Ein frisch gelesener Stand hat Vorrang vor dem persistent gespeicherten.
+    # Ollama history is read jointly for both backend views.
+    # Freshly read state takes precedence over persisted state.
     from llm_top_ollama import history_collector
     collector = history_collector()
     collector.start()
     ollama_history = collector.current()
     lines.extend(common.cost_summary(ollama_history, monitor.usage.history()))
     if collector.error:
-        lines.append(f"{YEL}Ollama-Historie: {collector.error}{RST}")
+        lines.append(f"{YEL}Ollama history: {collector.error}{RST}")
     lines.append("")
 
     header = (
-        f"{'Modell':<13}{'Eng':<4}{'Run':>3} {'Wait':>4}  "
-        f"{'Out t/s':>7} {'Ø t/s':>7} {'Prefill':>8} {'KV':>5} {'Spec':>5}"
+        f"{'Model':<13}{'Eng':<4}{'Run':>3} {'Wait':>4}  "
+        f"{'Out t/s':>7} {'Avg t/s':>7} {'Prefill':>8} {'KV':>5} {'Spec':>5}"
     )
     lines.append(f"{BOLD}{header}{RST}")
     lines.append("─" * W)
@@ -632,7 +631,7 @@ def render(monitor, notice=None):
         )
         lines.append(color + text + RST)
     if not rows:
-        lines.append("keine vLLM-Metriken verfügbar")
+        lines.append("no vLLM metrics available")
     lines.append("─" * W)
     total_running = sum(number(row["running"]) for row in rows)
     total_waiting = sum(number(row["waiting"]) for row in rows)
@@ -647,12 +646,12 @@ def render(monitor, notice=None):
         if any(row["live_prefill"] is not None for row in rows) else "…"
     )
     lines.append(
-        f"{BOLD}Σ {total_running:.0f} laufend · {total_waiting:.0f} wartend · "
+        f"{BOLD}Σ {total_running:.0f} running · {total_waiting:.0f} waiting · "
         f"Out {output_text} t/s · Prefill {prefill_text} t/s{RST}"
     )
-    lines.append("keine Request-/Slot-IDs in /metrics")
+    lines.append("no request/slot IDs in /metrics")
 
-    # Die Stundenrate bleibt eine Momentaufnahme aus zwei Metrik-Stichproben.
+    # The hourly rate remains a snapshot from two metric samples.
     cached_metric_present = metric_sum(
         monitor.samples, "vllm:prompt_tokens_cached_total") is not None
     api_hour = 0.0
@@ -666,8 +665,8 @@ def render(monitor, notice=None):
             live_cached = monitor.tracker.rate(
                 "vllm:prompt_tokens_cached_total", group)
         elif prices is not None:
-            # Bei älteren vLLM-Versionen fehlt die Cache-Metrik; dann wird
-            # der normale Input-Preis für alle Prompt-Tokens verwendet.
+            # Older vLLM versions lack the cache metric; in that case, use the
+            # normal input price for all prompt tokens.
             live_cached = 0.0
         if (
             prices is not None
@@ -684,13 +683,13 @@ def render(monitor, notice=None):
                 live_priced = True
 
     api_text = eur(api_hour) + "/h" if live_priced else "–"
-    lines.append(f"API-Gegenwert jetzt {CYN}{api_text:>9}{RST}")
+    lines.append(f"API cost now {CYN}{api_text:>9}{RST}")
     lines.append("")
 
-    lines.append(f"{BOLD}Abgeschlossene Requests (aggregiert seit vLLM-Start){RST}")
+    lines.append(f"{BOLD}Completed requests (aggregated since vLLM started){RST}")
     completed_header = (
-        f"{'Modell':<13}{'Eng':<4}{'Anfr.':>6}{'PromptØ':>8}"
-        f"{'OutØ':>8}{'PP/s':>8}{'Out t/s':>8}{'Spec':>8}"
+        f"{'Model':<13}{'Eng':<4}{'Req.':>5} {'Prompt':>8}"
+        f"{'Out avg':>8}{'PP/s':>8}{'Out t/s':>8}{'Spec':>8}"
     )
     lines.append(f"{BOLD}{completed_header}{RST}")
     lines.append("─" * W)
@@ -705,19 +704,18 @@ def render(monitor, notice=None):
         lines.append(text)
     if not rows:
         lines.append("–")
-    lines.append("PP/s = Prefill-Tokens / Prefill-Zeit;")
-    lines.append("Out t/s = harmonisches Mittel der Request-Werte.")
+    lines.append("PP/s = Prefill tokens / Prefill time;")
+    lines.append("Out t/s = harmonic mean of request values.")
 
     lines.append("")
-    # Dezent abgesetzt ganz unten: nur die zwei Wechsel-Tastenkombinationen.
+    # Subtle footer at the bottom: switching and quitting.
     lines.append("")
     lines.append(control_hint())
-    sys.stdout.write("\033[H" + "\033[K\n".join(lines) + "\033[K\n\033[0m\033[J")
-    sys.stdout.flush()
+    common.write_frame(lines, plain=plain)
 
 
 class VllmBackend:
-    """Einheitliche Backend-Schnittstelle für das gemeinsame Programm."""
+    """Common backend interface for the shared program."""
 
     name = "vllm"
 
@@ -734,8 +732,8 @@ class VllmBackend:
         except Exception as error:
             self.monitor.error = str(error)
 
-    def render(self):
-        render(self.monitor, self.notice)
+    def render(self, plain=False):
+        render(self.monitor, self.notice, plain=plain)
 
     def close(self):
         self.monitor.usage.save()

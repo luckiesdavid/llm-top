@@ -1,7 +1,7 @@
 [Desktop Entry]
 Type=Application
 Name=llm-top
-Comment=Ollama- und vLLM-Token-Raten im Terminal anzeigen
+Comment=Show Ollama and vLLM token rates in a terminal
 Exec=gnome-terminal --title=llm-top --geometry=80x28 -- llm-top
 Icon=utilities-system-monitor
 Terminal=false

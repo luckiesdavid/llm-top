@@ -1,10 +1,10 @@
 # llm-top
 
-Gemeinsamer Terminal-Monitor für **Ollama** und **vLLM**. Die App kombiniert die
-Systemanzeige, Modellnamen und API-Preise beider bisherigen Programme, aber behält
-ihre unterschiedlichen Datenquellen und semantischen Grenzen bei.
+A shared terminal monitor for **Ollama** and **vLLM**. The app combines the
+system display, model names, and API prices from both previous programs while
+preserving their different data sources and semantic limitations.
 
-## Installation unter Linux
+## Installation on Linux
 
 ```bash
 mkdir -p ~/projects ~/.local/bin
@@ -12,105 +12,109 @@ git clone https://github.com/luckiesdavid/llm-top.git ~/projects/llm-top
 ln -s ~/projects/llm-top/llm-top.py ~/.local/bin/llm-top
 ```
 
-Für den Befehl `llm-top` und den optionalen GNOME-Starter muss `~/.local/bin` im Suchpfad liegen. Die externen Skripte für `switch` sind separat einzurichten.
+For the `llm-top` command and the optional GNOME launcher, `~/.local/bin` must
+be in your path. The external scripts used by `switch` must be configured
+separately.
 
-## Starten
+## Starting
 
 ```bash
-# Backend automatisch erkennen
+# Detect the backend automatically
 python3 ~/projects/llm-top/llm-top.py
 
-# Backend ausdrücklich wählen
+# Select a backend explicitly
 python3 ~/projects/llm-top/llm-top.py --backend ollama
 python3 ~/projects/llm-top/llm-top.py --backend vllm
 
-# vLLM an einer anderen Adresse oder einmalig abfragen
-python3 ~/projects/llm-top/llm-top.py --backend vllm --url http://127.0.0.1:8000 --once
+# Query vLLM at another address or once as plain text
+python3 ~/projects/llm-top/llm-top.py --backend vllm \
+  --url http://127.0.0.1:8000 --once
+
+# Show all options, examples, and key combinations
+python3 ~/projects/llm-top/llm-top.py --help
 ```
 
-`LLM_TOP_BACKEND=ollama` oder `LLM_TOP_BACKEND=vllm` legt das Standard-Backend
-fest. `VLLM_URL` und `VLLM_API_KEY` werden wie bei `vllm-top` ausgewertet. Bei
-`--backend auto` wird kein Backend geraten, wenn beide gleichzeitig erreichbar
-sind; dann ist eine ausdrückliche Auswahl nötig.
+`--once` removes colors and terminal control codes even when output is attached
+to a terminal. They are also removed automatically for redirected output.
+`LLM_TOP_BACKEND=ollama` or `LLM_TOP_BACKEND=vllm` sets the default backend.
+`VLLM_URL` and `VLLM_API_KEY` are handled like they are by `vllm-top`. With
+`--backend auto`, no backend is guessed when both are reachable at the same
+time; an explicit selection is then required.
 
-## Backend tatsächlich umschalten
+## Switching backends
 
-In der laufenden Monitor-Ansicht steht dezent abgesetzt und mit einer Leerzeile
-getrennt ganz unten der Hinweis: **Strg+O** für Ollama und **Strg+V** für vLLM.
-Zum Wechseln werden ausschließlich diese beiden Tastenkombinationen ausgewertet;
-die normalen Tasten O und V schalten nicht um. **Q** beendet den Monitor
-weiterhin, ohne dass dieser zusätzliche Schlüssel im Hinweis erscheint.
+The running monitor view shows a dimmed hint at the bottom, separated by a blank
+line. **Ctrl+O** switches to **Ollama** and **Ctrl+V** switches to **vLLM**.
+Only these two key combinations switch backends; the normal O and V keys do not.
+**Q** and **Ctrl+C** quit the monitor, and **Q=Quit** appears in the hint.
 
-Der Wechsel verwendet dabei dieselben vorhandenen Skripte wie die einmaligen
-Befehle:
+Switching uses the same existing scripts as the one-shot commands:
 
 ```bash
 llm-top switch ollama
 llm-top switch vllm
-# Alternativ:
+# Alternatively:
 llm-top --switch ollama
 llm-top --switch vllm
 ```
 
-**Achtung:** Der Wechsel stoppt den anderen Server. Das Ziel wird über
-`~/projects/vllm/run_ollama` beziehungsweise `~/projects/vllm/run_vllm` gestartet;
-die Skripte sperren gleichzeitige Wechsel und warten auf die API-Bereitschaft.
-Für Ollama kann dabei `sudo` einen Passwortprompt ausgeben. Die Oberfläche gibt
-das Terminal deshalb vorher wieder frei; das Wechsel-Skript läuft im Vordergrund.
-Danach startet `llm-top` automatisch die Zielansicht, ohne das Programm neu zu
-starten. Schlägt der Wechsel fehl, bleibt die bisherige Ansicht mit einer
-sichtbaren Fehlermeldung geöffnet. `LLM_TOP_SWITCH_DIR` kann das Verzeichnis der
-Wechsel-Skripte überschreiben.
+**Warning:** Switching stops the other server. The target is started through
+`~/projects/vllm/run_ollama` or `~/projects/vllm/run_vllm`; the scripts prevent
+concurrent switches and wait for API readiness. For Ollama, `sudo` may display a
+password prompt. The interface therefore releases the terminal beforehand, and
+the switch script runs in the foreground. Afterwards, `llm-top` automatically
+starts the target view without requiring the program to be restarted. If the
+switch fails, the previous view remains open with a visible error message.
+`LLM_TOP_SWITCH_DIR` can override the switch-script directory.
 
-Die einmaligen `switch`- beziehungsweise `--switch`-Befehle führen den Wechsel
-allein aus und enden danach. Die gemeinsame Kopfzeile zeigt außerdem eine aktive
-Ollama-Sperre während eines vLLM-Modellwechsels sowie danach an, wenn Ollama
-pausiert ist und ein vLLM-Container läuft. Dabei steht **vLLM-Container aktiv**
-links in hellem Grün und **Ollama pausiert** rechts in hellem Rot. Der Status
-wird in beiden Backend-Ansichten angezeigt.
+The one-shot `switch` and `--switch` commands perform only the switch and then
+exit. The shared header also shows an active Ollama lock during a vLLM model
+switch, and afterwards when Ollama is paused and a vLLM container is running.
+**vLLM container active** appears on the left in bright green and **Ollama
+paused** on the right in bright red. The status is shown in both backend views.
 
-Der Starter [llm-top.sh](./llm-top.sh) öffnet bei Bedarf ein Terminalfenster und
-reicht Argumente weiter. Beenden mit **Q** oder **Strg+C**.
+The [llm-top.sh](./llm-top.sh) launcher opens a terminal window when needed and
+forwards arguments. Quit with **Q** or **Ctrl+C**.
 
-## Aufbau
+## Structure
 
-| Datei | Zweck |
+| File | Purpose |
 |---|---|
-| `llm-top.py` | CLI, Backend-Erkennung und gemeinsame Abfrageschleife |
-| `llm_top_common.py` | RAM/Netz/GPU-Kopfzeile, Modellnamen, Preise und Formatierung |
-| `llm_top_ollama.py` | Ollama-Journal-, Runner- und Slot-Auswertung |
-| `llm_top_vllm.py` | vLLM-Prometheus-Parsing, Raten und aggregierte Tabelle |
-| `llm-top.sh` | Terminal-Starter |
-| `llm-top.desktop` | App-Menü-Eintrag |
-| `tests/test_llm_top.py` | Parser-, Raten-, Tastensteuerungs- und Wechsel-Tests |
+| `llm-top.py` | CLI, backend detection, and shared polling loop |
+| `llm_top_common.py` | System header, model names, prices, and formatting |
+| `llm_top_ollama.py` | Ollama journal, runner, and slot analysis |
+| `llm_top_vllm.py` | vLLM Prometheus parsing, rates, and aggregated table |
+| `llm-top.sh` | Terminal launcher |
+| `llm-top.desktop` | Application menu entry |
+| `tests/test_llm_top.py` | Parser, rate, keyboard-control, and switch tests |
 
-Ollama zeigt weiterhin Slots und Einzelrequests aus Logs. vLLM zeigt weiterhin
-nur aggregierte `/metrics`-Werte; es werden keine Request- oder Slot-IDs erfunden.
+Ollama continues to show slots and individual requests from logs. vLLM continues
+to show only aggregated `/metrics` values; no request or slot IDs are invented.
 
-Alle API-Gegenwerte werden in **EUR** angezeigt. Die bisherigen Referenzpreise
-wurden mit `1 USD = 0,85 EUR` umgerechnet. Für `nemochonk-nano` (Mistral 5 Nano)
-sind zusätzlich die Cache-Preise hinterlegt: Input `0,08925 €`, gecachtes Input
-`0,010625 €` und Output `0,255 €` pro Million Tokens. Gecachte Prompt-Tokens
-werden mit dem separaten Cache-Preis statt mit dem normalen Input-Preis berechnet.
+All API equivalents are shown in **EUR**. The existing reference prices were
+converted using `1 USD = 0.85 EUR`. For `nemochonk-nano` (Mistral 5 Nano),
+cached prices are also stored: input `0.08925 €`, cached input `0.010625 €`,
+and output `0.255 €` per million tokens. Cached prompt tokens are calculated
+using the separate cache price instead of the normal input price.
 
-Beide Backend-Ansichten zeigen oben eine gemeinsame EUR-Zeile:
-`heute … · Woche … · gesamt …`. Die Woche umfasst Montag bis Sonntag; jede
-Zahl summiert die bekannten Werte beider Backends.
+Both backend views show a shared EUR line at the top:
+`today … · week … · total …`. The week runs from Monday through Sunday; each
+number sums the known values from both backends.
 
-- Ollama wertet das Journal seit dem aktuellen PGX-Boot aus. Ältere Boots werden
-  nicht übernommen. Bekannte Tokens unvollständiger Requests bleiben in den Token-
-  Summen, erhalten aber keinen geschätzten EUR-Gegenwert.
-- vLLM speichert aggregierte `/metrics`-Snapshots im XDG-State. Die erste
-  Stichprobe ist nur eine Baseline; gezählt werden ausschließlich beobachtete,
-  nichtnegative Zähler-Deltas. Werte vor Monitorbeginn oder Serverstart sowie
-  Neustart-, fehlenden und Mitternachtsperioden werden nicht hochgerechnet.
+- Ollama analyzes the journal since the current PGX boot. Older boots are not
+  included. Known tokens from incomplete requests remain in token totals but do
+  not receive an estimated EUR cost.
+- vLLM stores aggregated `/metrics` snapshots in XDG state. The first sample is
+  only a baseline; only observed, nonnegative counter deltas are counted. Values
+  before monitor or server startup, restarts, missing periods, and midnight
+  boundaries are not extrapolated.
 
-**gesamt** ist deshalb die bekannte Teilsumme des aktuellen PGX-Boots, keine
-vollständige Summe über frühere Boots. `≥` kennzeichnet fehlende oder nicht
-bewertbare Werte; fehlende Perioden werden nicht geschätzt. Die Stundenanzeige
-bleibt eine Momentaufnahme und benötigt zwei Stichproben.
+**total** is therefore the known subtotal for the current PGX boot, not a
+complete sum across earlier boots. `≥` marks missing or unpriceable values;
+missing periods are not estimated. The hourly display remains a snapshot and
+requires two samples.
 
-## Installation als Befehl
+## Installation as a command
 
 ```bash
 chmod +x ~/projects/llm-top/llm-top.py ~/projects/llm-top/llm-top.sh
@@ -118,7 +122,7 @@ ln -s ~/projects/llm-top/llm-top.py ~/.local/bin/llm-top
 cp ~/projects/llm-top/llm-top.desktop ~/.local/share/applications/
 ```
 
-Danach reicht `llm-top` oder `llm-top --backend vllm`. Zum Entfernen:
+Afterwards, `llm-top` or `llm-top --backend vllm` is sufficient. To remove it:
 
 ```bash
 rm ~/.local/bin/llm-top ~/.local/share/applications/llm-top.desktop
@@ -131,15 +135,16 @@ cd ~/projects/llm-top
 python3 -m unittest discover -s tests -v
 ```
 
-Voraussetzungen sind Python 3.8 oder neuer sowie das jeweilige Backend. Für
-Ollama werden Lesezugriff auf sein systemd-Journal und optional `nvidia-smi`
-benötigt; für vLLM wird die Prometheus-Schnittstelle `/metrics` benötigt.
+Python 3.8 or newer and the respective backend are required. Ollama needs read
+access to its systemd journal and optionally `nvidia-smi`; vLLM needs the
+Prometheus `/metrics` endpoint.
 
-## llm-top – Verzeichnisstruktur
+## llm-top – directory structure
 
-Mit `llm-top` startest du den Monitor für Ollama und vLLM. Der Befehl `~/.local/bin/llm-top` verweist auf `~/projects/llm-top/llm-top.py`.
+Run `llm-top` to start the monitor for Ollama and vLLM. The command
+`~/.local/bin/llm-top` points to `~/projects/llm-top/llm-top.py`.
 
-Die folgenden Dateien sind in Git erfasst.
+The following files are tracked in Git.
 
 ```text
 ~/projects/llm-top/

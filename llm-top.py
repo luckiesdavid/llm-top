@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""llm-top: ein Terminal-Monitor für Ollama und vLLM.
+"""llm-top: a terminal monitor for Ollama and vLLM.
 
-Beispiele:
+Examples:
     python3 llm-top.py
     python3 llm-top.py --backend ollama
     python3 llm-top.py --backend vllm --url http://127.0.0.1:8000
@@ -28,19 +28,19 @@ OLLAMA_URL = "http://127.0.0.1:11434"
 SWITCH_DIR = os.environ.get(
     "LLM_TOP_SWITCH_DIR", os.path.expanduser("~/projects/vllm"))
 SWITCH_SCRIPTS = {"ollama": "run_ollama", "vllm": "run_vllm"}
-SWITCH_KEYS = {"\x0f": "ollama", "\x16": "vllm"}  # Strg+O, Strg+V
+SWITCH_KEYS = {"\x0f": "ollama", "\x16": "vllm"}  # Ctrl+O, Ctrl+V
 QUIT_KEYS = {"q", "Q"}
 
 
 class SwitchRequest:
-    """Internes Signal: Der Monitor soll zu einem anderen Backend wechseln."""
+    """Internal signal requesting a switch to another backend."""
 
     def __init__(self, target):
         self.target = target
 
 
 class TerminalInput:
-    """Tastatureingabe ohne Enter; die Original-Einstellungen werden wiederhergestellt."""
+    """Read keyboard input without Enter and restore the original settings."""
 
     def __init__(self):
         self.fd = None
@@ -53,7 +53,7 @@ class TerminalInput:
             self.fd = sys.stdin.fileno()
             self.original = termios.tcgetattr(self.fd)
             tty.setcbreak(self.fd)
-            # Strg+O und Strg+V nicht als Terminal-Sonderfunktionen behandeln.
+            # Do not treat Ctrl+O and Ctrl+V as terminal special functions.
             attrs = termios.tcgetattr(self.fd)
             attrs[0] &= ~(termios.IXON | getattr(termios, "IEXTEN", 0))
             termios.tcsetattr(self.fd, termios.TCSADRAIN, attrs)
@@ -72,7 +72,7 @@ class TerminalInput:
 
 
 def read_key(timeout=0):
-    """Einen Tastendruck ohne Blockieren lesen; None bedeutet keine Eingabe."""
+    """Read one key without blocking; None means no input."""
     try:
         if not sys.stdin.isatty():
             if timeout:
@@ -90,34 +90,42 @@ def read_key(timeout=0):
 
 
 def key_action(key):
-    """Nur Strg+O/Strg+V schalten das Backend; Q beendet den Monitor."""
+    """Only Ctrl+O/Ctrl+V switch backends; Q quits the monitor."""
     if key in QUIT_KEYS:
         return "quit"
     return SWITCH_KEYS.get(key)
 
 
+def stdout_isatty():
+    """Return whether stdout is a terminal, even for closed streams."""
+    try:
+        return sys.stdout.isatty()
+    except (OSError, ValueError):
+        return False
+
+
 def switch_backend(name):
-    """Den vorhandenen Backend-Wechsel ausführen und auf dessen Ergebnis warten."""
+    """Run the existing backend switch script and wait for its result."""
     script = os.path.join(SWITCH_DIR, SWITCH_SCRIPTS[name])
     if not os.path.isfile(script) or not os.access(script, os.X_OK):
-        raise RuntimeError(f"Wechsel-Skript nicht ausführbar: {script}")
+        raise RuntimeError(f"Switch script is not executable: {script}")
     print(
-        f"Backendwechsel zu {name}: der andere Server wird dabei gestoppt. "
-        "Das Skript wartet auf die Bereitschaft."
+        f"Switching to {name}: the other server will be stopped. "
+        "The script waits for readiness."
     )
     try:
         result = subprocess.run([script], check=False)
     except OSError as error:
-        raise RuntimeError(f"Wechsel-Skript konnte nicht gestartet werden: {error}") from error
+        raise RuntimeError(f"Could not start switch script: {error}") from error
     if result.returncode:
         raise RuntimeError(
-            f"Backendwechsel zu {name} fehlgeschlagen (Exit {result.returncode})."
+            f"Switch to {name} failed (exit {result.returncode})."
         )
     return 0
 
 
 def vllm_reachable(url):
-    """Prüfen, ob die vLLM-Metrics-Schnittstelle erreichbar ist."""
+    """Check whether the vLLM metrics endpoint is reachable."""
     headers = {}
     api_key = os.environ.get("VLLM_API_KEY")
     if api_key:
@@ -131,7 +139,7 @@ def vllm_reachable(url):
 
 
 def ollama_reachable():
-    """Ollama über API oder laufende llama-server-Prozesse erkennen."""
+    """Detect Ollama through its API or running llama-server processes."""
     try:
         with urllib.request.urlopen(OLLAMA_URL + "/api/tags", timeout=0.7):
             return True
@@ -150,21 +158,21 @@ def ollama_reachable():
 
 
 def detect_backend(url):
-    """Eindeutiges Backend erkennen; bei Mehrdeutigkeit nicht raten."""
+    """Detect a unique backend without guessing when detection is ambiguous."""
     vllm_found = vllm_reachable(url)
     ollama_found = ollama_reachable()
     if vllm_found and ollama_found:
         raise RuntimeError(
-            "Ollama und vLLM sind beide erreichbar. Bitte --backend ollama "
-            "oder --backend vllm angeben."
+            "Ollama and vLLM are both reachable. Please specify --backend ollama "
+            "or --backend vllm."
         )
     if vllm_found:
         return "vllm"
     if ollama_found:
         return "ollama"
     raise RuntimeError(
-        "Kein erreichbares Ollama- oder vLLM-Backend gefunden. "
-        "Backend ausdrücklich mit --backend ollama oder --backend vllm wählen."
+        "No reachable Ollama or vLLM backend found. "
+        "Select a backend explicitly with --backend ollama or --backend vllm."
     )
 
 
@@ -173,15 +181,15 @@ def make_backend(name, url):
         return ollama.OllamaBackend()
     if name == "vllm":
         return vllm.VllmBackend(url)
-    raise ValueError(f"unbekanntes Backend: {name}")
+    raise ValueError(f"unknown backend: {name}")
 
 
 def run(backend, once=False, interactive=None, notice=None):
-    """Einen Backend-Lebenszyklus mit Tastensteuerung ausführen.
+    """Run one backend lifecycle with keyboard controls.
 
-    Ein Wechselkey beendet nur die aktuelle Backend-Ansicht und gibt ein
-    SwitchRequest zurück. Der aufrufende Monitor führt danach das Wechsel-Skript
-    aus, nachdem Terminal und Backend-Lebenszyklus sauber beendet wurden.
+    A switch key ends only the current backend view and returns a SwitchRequest.
+    The calling monitor then runs the switch script after the terminal and
+    backend lifecycle have been cleaned up.
     """
     if interactive is None:
         try:
@@ -190,6 +198,7 @@ def run(backend, once=False, interactive=None, notice=None):
             interactive = False
     backend.notice = notice
     terminal = TerminalInput() if interactive else None
+    plain = once or not interactive or not stdout_isatty()
     try:
         if terminal is not None:
             terminal.__enter__()
@@ -199,10 +208,11 @@ def run(backend, once=False, interactive=None, notice=None):
             print(f"llm-top: {error}", file=sys.stderr)
             return 1
 
-        sys.stdout.write("\033[?25l\033[2J")
+        if not plain:
+            sys.stdout.write("\033[?25l\033[2J")
         while True:
             backend.poll()
-            backend.render()
+            backend.render(plain=plain)
             if once:
                 return 1 if backend.failed else 0
             key = read_key(POLL_INTERVAL) if interactive else None
@@ -223,17 +233,18 @@ def run(backend, once=False, interactive=None, notice=None):
             try:
                 backend.close()
             except Exception:
-                # Die Terminalbereinigung ist wichtiger als ein Cleanup-Fehler.
+                # Terminal cleanup is more important than a cleanup error.
                 pass
         finally:
             if terminal is not None:
                 terminal.close()
-            sys.stdout.write("\033[?25h\n")
+            if not plain:
+                sys.stdout.write("\033[?25h\n")
             sys.stdout.flush()
 
 
 def run_monitor(name, url, once=False):
-    """Monitor behalten und bei Tastendruck den tatsächlichen Backend-Wechsel ausführen."""
+    """Keep the monitor running and perform requested backend switches."""
     notice = None
     while True:
         backend = make_backend(name, url)
@@ -241,61 +252,87 @@ def run_monitor(name, url, once=False):
         if not isinstance(result, SwitchRequest):
             return result
 
-        # Das Wechsel-Skript braucht ein normales Terminal für sudo und eigene
-        # Statusmeldungen. run() hat die Tastatur bereits wiederhergestellt.
-        sys.stdout.write("\033[2J\033[H")
-        sys.stdout.flush()
+        # The switch script needs a normal terminal for sudo and its own status
+        # messages. run() has already restored the keyboard.
+        if stdout_isatty():
+            sys.stdout.write("\033[2J\033[H")
+            sys.stdout.flush()
         try:
             switch_backend(result.target)
         except RuntimeError as error:
-            # Die bisherige Ansicht weiter anzeigen und den Fehler sichtbar machen.
-            notice = f"Wechsel zu {result.target} fehlgeschlagen: {error}"
+            # Keep the current view and make the error visible.
+            notice = f"Switch to {result.target} failed: {error}"
         else:
             name = result.target
-            notice = f"Backend {name} aktiv"
+            notice = f"Backend {name} active"
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(
+        description="Terminal monitor for Ollama and vLLM",
+        usage=(
+            "llm-top [--backend {auto,ollama,vllm}] [--url URL] [--once]\n"
+            "       llm-top switch {ollama,vllm}\n"
+            "       llm-top --switch {ollama,vllm}"
+        ),
+        epilog="""Examples:
+  llm-top
+  llm-top --backend ollama
+  llm-top --backend vllm --url http://127.0.0.1:8000 --once
+  llm-top switch ollama
+  llm-top --switch vllm
+
+Keys in the monitor:
+  Ctrl+O       switch to Ollama
+  Ctrl+V       switch to vLLM
+  Q / Ctrl+C   quit
+
+Environment variables:
+  LLM_TOP_BACKEND  auto, ollama, or vllm
+  VLLM_URL         Default vLLM API URL
+  VLLM_API_KEY     Bearer token for vLLM requests
+""",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
     parser.add_argument(
         "action", nargs="?", choices=("switch",),
-        help="Backend tatsächlich umschalten: switch ollama|vllm",
+        help="Switch backends",
     )
     parser.add_argument(
         "target", nargs="?", choices=("ollama", "vllm"),
-        help="Ziel des Backend-Wechsels",
+        help=argparse.SUPPRESS,
     )
     parser.add_argument(
         "--switch", dest="switch_option", choices=("ollama", "vllm"),
-        metavar="BACKEND", help="Backend umschalten (Alias für switch BACKEND)",
+        metavar="BACKEND", help="Switch backend (alias for switch BACKEND)",
     )
     parser.add_argument(
         "--backend",
         choices=("auto", "ollama", "vllm"),
         default=os.environ.get("LLM_TOP_BACKEND", "auto"),
-        help="Backend auswählen oder automatisch erkennen (Standard: auto)",
+        help="Select a backend or detect it automatically (default: auto)",
     )
     parser.add_argument(
         "--url",
         default=vllm.DEFAULT_URL,
-        help="vLLM-API-Basis-URL (oder VLLM_URL)",
+        help="vLLM API base URL (default: VLLM_URL or localhost:8000)",
     )
     parser.add_argument(
         "--once",
         action="store_true",
-        help="einmal abfragen, anzeigen und beenden",
+        help="Query once, display plain text, and exit",
     )
     args = parser.parse_args(argv)
     target = args.switch_option
     if args.action == "switch":
         if target is not None or args.target is None:
-            parser.error("switch benötigt genau ein Ziel: ollama oder vllm")
+            parser.error("switch requires exactly one target: ollama or vllm")
         target = args.target
     elif args.target is not None:
-        parser.error("Das Ziel ist nur mit dem switch-Befehl erlaubt.")
+        parser.error("A target is only allowed with the switch command.")
     if target is not None:
         if args.once:
-            parser.error("--once ist bei einem Backendwechsel nicht erlaubt.")
+            parser.error("--once cannot be used with a backend switch.")
         try:
             return switch_backend(target)
         except RuntimeError as error:

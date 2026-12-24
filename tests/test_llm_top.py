@@ -42,13 +42,21 @@ class CommonTests(unittest.TestCase):
             common.price_of("registry.ollama.ai/namespace/mistral-small-4-oc:latest"),
             (0.1275, 0.51),
         )
-        self.assertIsNone(common.price_of("unbekannt"))
+        self.assertIsNone(common.price_of("unknown-model"))
         self.assertEqual(common.eur(0.5), "0.5000€")
         self.assertEqual(common.eur(1.25), "1.25€")
 
+    def test_plain_frame_removes_terminal_formatting(self):
+        output = io.StringIO()
+        with mock.patch.object(common.sys, "stdout", new=output):
+            common.write_frame(
+                [f"{common.RED}Error{common.RST}", "ok"], plain=True
+            )
+        self.assertEqual(output.getvalue(), "Error\nok\n")
+
     def test_token_cost_separates_cached_input(self):
         prices = (0.08925, 0.255)
-        # 1M normal input, 1M cached input und 1M output.
+        # 1M normal input, 1M cached input, and 1M output.
         self.assertAlmostEqual(
             common.token_cost(2000000, 1000000, prices, 0.010625, 1000000),
             0.08925 + 0.010625 + 0.255,
@@ -57,15 +65,15 @@ class CommonTests(unittest.TestCase):
         self.assertIsNone(common.token_cost(2000000, 1000000, None, 0.010625, 0))
 
     def test_cost_summary_combines_backends_and_iso_week(self):
-        # Mittwoch, 23.12.2026: Montag bis Sonntag ist die ISO-Woche.
+        # Wednesday, 2026-12-23: Monday through Sunday is the ISO week.
         now = time.mktime((2026, 12, 23, 12, 0, 0, 0, 0, -1))
         ollama_history = {
             "total": {"eur": 0.121},
             "days": {
-                "2026-12-20": {"eur": 0.100},  # vorige Woche
+                "2026-12-20": {"eur": 0.100},  # previous week
                 "2026-12-21": {"eur": 0.010},
                 "2026-12-23": {"eur": 0.001},
-                "2026-12-28": {"eur": 0.010},  # nächste Woche
+                "2026-12-28": {"eur": 0.010},  # next week
             },
         }
         vllm_history = {
@@ -80,10 +88,10 @@ class CommonTests(unittest.TestCase):
         }
         lines = common.cost_summary(ollama_history, vllm_history, now=now)
         self.assertEqual(lines, [
-            "heute 0.0030€ · Woche 0.0330€ · gesamt ≥0.3630€"
+            "today 0.0030€ · week 0.0330€ · total ≥0.3630€"
         ])
         self.assertNotIn("O ", lines[0])
-        self.assertNotIn("Lücke", lines[0])
+        self.assertNotIn("gap", lines[0])
 
     def test_cost_summary_marks_gaps_and_missing_backends(self):
         now = time.mktime((2026, 12, 23, 12, 0, 0, 0, 0, -1))
@@ -96,14 +104,14 @@ class CommonTests(unittest.TestCase):
         }
         lines = common.cost_summary(ollama_history, vllm_history, now=now)
         self.assertEqual(len(lines), 1)
-        self.assertTrue(lines[0].startswith("heute ≥0.0030€"))
-        self.assertNotIn("Lücke", lines[0])
+        self.assertTrue(lines[0].startswith("today ≥0.0030€"))
+        self.assertNotIn("gap", lines[0])
 
         missing_vllm = common.cost_summary(
             ollama_history, vllm._new_history(), now=now
         )
         self.assertEqual(len(missing_vllm), 1)
-        self.assertTrue(missing_vllm[0].startswith("heute ≥0.0010€"))
+        self.assertTrue(missing_vllm[0].startswith("today ≥0.0010€"))
         self.assertNotIn("O ", missing_vllm[0])
 
     def test_cost_summary_marks_unassigned_vllm_gaps(self):
@@ -116,14 +124,14 @@ class CommonTests(unittest.TestCase):
         vllm_history = {
             "total": {"eur": 0.002},
             "days": {date: {"eur": 0.002}},
-            # Älterer Stand: globale Lücke, aber keine Tageszuordnung.
+            # Older state: a global gap, but no day-level assignment.
             "coverage": {"snapshots": 2, "baselines": 1},
         }
         lines = common.cost_summary(ollama_history, vllm_history, now=now)
         self.assertEqual(lines, [
-            "heute ≥0.0030€ · Woche ≥0.0030€ · gesamt ≥0.0030€"
+            "today ≥0.0030€ · week ≥0.0030€ · total ≥0.0030€"
         ])
-        self.assertNotIn("Lücke", lines[0])
+        self.assertNotIn("gap", lines[0])
 
     def test_system_header_uses_common_system_values(self):
         with mock.patch.object(common, "ram", return_value=(50.0, 100.0)), \
@@ -133,7 +141,7 @@ class CommonTests(unittest.TestCase):
             lines = common.system_header("test", model_gb=12)
         self.assertIn("test", lines[0])
         self.assertIn("50.0/100 GB", lines[1])
-        self.assertIn("Modelle 12 GB", lines[1])
+        self.assertIn("Models 12 GB", lines[1])
 
     def test_system_header_displays_active_before_paused_status(self):
         with mock.patch.object(common, "ram", return_value=(50.0, 100.0)), \
@@ -141,13 +149,13 @@ class CommonTests(unittest.TestCase):
                 mock.patch.object(common, "gpu", return_value=None), \
                 mock.patch.object(
                     common, "ollama_service_status",
-                    return_value="Ollama pausiert · vLLM-Container aktiv",
+                    return_value="Ollama paused · vLLM container active",
                 ):
             lines = common.system_header("test")
         self.assertEqual(
             lines[-1],
-            f"{common.LIGHT_GRN}vLLM-Container aktiv{common.RST} · "
-            f"{common.LIGHT_RED}Ollama pausiert{common.RST}",
+            f"{common.LIGHT_GRN}vLLM container active{common.RST} · "
+            f"{common.LIGHT_RED}Ollama paused{common.RST}",
         )
 
 
@@ -162,7 +170,7 @@ class ServiceStatusTests(unittest.TestCase):
         with mock.patch.object(common, "_wechsel_lock_active", return_value=True), \
                 mock.patch.object(common.subprocess, "run") as run:
             status = common.ollama_service_status()
-        self.assertEqual(status, "Ollama-Sperre aktiv · Modellwechsel läuft")
+        self.assertEqual(status, "Ollama lock active · model switch in progress")
         run.assert_not_called()
 
     def test_inactive_ollama_and_vllm_container_shows_pause(self):
@@ -173,7 +181,7 @@ class ServiceStatusTests(unittest.TestCase):
                 mock.Mock(stdout="nemochonk\n"),
             ]
             status = common.ollama_service_status()
-        self.assertEqual(status, "Ollama pausiert · vLLM-Container aktiv")
+        self.assertEqual(status, "Ollama paused · vLLM container active")
 
 
 class VllmMetricTests(unittest.TestCase):
@@ -350,7 +358,7 @@ class OllamaStatisticsTests(unittest.TestCase):
         ):
             for line in lines:
                 ollama.handle(line)
-            # Ein Cursor-Overlap kann denselben Request erneut liefern.
+            # A cursor overlap can return the same request again.
             for line in lines:
                 ollama.handle(line)
         self.assertEqual(ollama.history["total"]["n"], 1)
@@ -363,8 +371,8 @@ class OllamaStatisticsTests(unittest.TestCase):
 
     def test_identical_messages_in_a_new_lifecycle_are_counted(self):
         ts = time.time() - 100
-        # Dieselben Nachrichtentexte und Tokenwerte dürfen in einem späteren
-        # Request nicht durch alte Exact-Line-Einträge unterdrückt werden.
+        # The same messages and token values in a later request must not be
+        # suppressed by old exact-line entries.
         first = self.request_lines(ts, prompt=1000, output=100)
         second = self.request_lines(ts + 10, prompt=1000, output=100)
         with mock.patch.object(
@@ -381,8 +389,8 @@ class OllamaStatisticsTests(unittest.TestCase):
 
     def test_exact_replay_after_stop_is_not_a_new_lifecycle(self):
         ts = time.time() - 100
-        # Selbst wenn alle Journal-Zeitstempel gleich sind, ist eine exakte
-        # erneute Lieferung derselben Zeilenfolge ein Cursor-Overlap.
+        # Even if all journal timestamps are identical, an exact replay of the
+        # same line sequence is a cursor overlap.
         lines = [
             self.journal_line(
                 ts, "new prompt, n_ctx_slot = 128, task.n_tokens = 1000"
@@ -441,7 +449,7 @@ class OllamaStatisticsTests(unittest.TestCase):
                 ollama.handle(line)
             for line in second[:2]:
                 ollama.handle(line)
-            # Baseline und Follow können denselben alten Abschnitt erneut liefern.
+            # Baseline and follow can return the same old section again.
             for line in first:
                 ollama.handle(line)
             self.assertEqual(ollama.history["total"]["n"], 1)
@@ -463,8 +471,8 @@ class OllamaStatisticsTests(unittest.TestCase):
         ):
             for line in lines:
                 ollama.handle(line)
-            # Nicht identische, verspätete Zeilen dürfen keinen Phantom-Request
-            # erzeugen und den bereits abgeschlossenen Request nicht ändern.
+            # Non-identical, late lines must not create a phantom request or
+            # change an already completed request.
             ollama.handle(lines[1].replace("10.0 ms", "11.0 ms").replace(
                 f"{ts + 1:.6f}", f"{ts + 4:.6f}"
             ))
@@ -487,8 +495,8 @@ class OllamaStatisticsTests(unittest.TestCase):
                 ollama.handle(line)
             ollama.handle(second[0])
             ollama.handle(second[1])
-            # Auch nicht identische, verspätete Zeilen des alten Requests
-            # dürfen den neuen Request mit derselben Task-ID nicht verändern.
+            # Even non-identical, late lines from the old request must not
+            # change the new request with the same task ID.
             ollama.handle(first[2].replace("20.0 ms", "21.0 ms").replace(
                 f"{ts + 2:.6f}", f"{ts + 4:.6f}"
             ))
@@ -572,7 +580,7 @@ class OllamaStatisticsTests(unittest.TestCase):
     def test_new_prompt_discards_stale_live_model_mapping(self):
         ts = time.time() - 100
         key = (0, 1)
-        ollama.START = 0  # historischen Testzeilen ebenfalls Live-Verhalten geben
+        ollama.START = 0  # also give historical test lines live behavior
         ollama.runners = [
             {"name": "old-model", "port": 1, "np": 1},
             {"name": "new-model", "port": 2, "np": 1},
@@ -589,8 +597,8 @@ class OllamaStatisticsTests(unittest.TestCase):
         self.assertEqual(ollama.pending[key]["model"], "?")
         self.assertNotIn(key, ollama.task_model)
 
-        # Erst eine nachträgliche, eindeutige Live-Zuordnung darf den Pending-
-        # Request benennen; die alte Modellzuordnung ist jetzt nicht mehr maßgeblich.
+        # Only a later, unambiguous live assignment may name the pending
+        # request; the old model assignment is no longer authoritative.
         ollama.task_model[key] = "new-model"
         ollama.handle(self.journal_line(
             ts + 1,
@@ -695,7 +703,7 @@ class OllamaStatisticsTests(unittest.TestCase):
             ollama.render("test", ollama_history=supplied, vllm_history={})
         text = output.getvalue()
         self.assertIn(
-            "heute ≥0.0100€ · Woche ≥0.0100€ · gesamt ≥0.0100€", text
+            "today ≥0.0100€ · week ≥0.0100€ · total ≥0.0100€", text
         )
         self.assertNotIn("O 0.0100€ +", text)
         self.assertNotIn("0.9900€", text)
@@ -773,14 +781,24 @@ class RendererTests(unittest.TestCase):
             )
         text = output.getvalue()
         self.assertIn(
-            "heute ≥0.0030€ · Woche ≥0.0030€ · gesamt ≥0.0030€", text
+            "today ≥0.0030€ · week ≥0.0030€ · total ≥0.0030€", text
         )
         self.assertNotIn("O 0.0010€ +", text)
-        self.assertNotIn("Teilsumme · Boot", text)
-        self.assertNotIn("Lücken", text)
-        self.assertNotIn("Ollama Modelle:", text)
-        self.assertNotIn("vLLM Tage:", text)
+        self.assertNotIn("Subtotal · boot", text)
+        self.assertNotIn("measurement gaps:", text)
+        self.assertNotIn("Ollama models:", text)
+        self.assertNotIn("vLLM days:", text)
         self.assertNotIn("{RST}", text)
+        self.assertIn("t/s Avg t/s", text)
+        self.assertIn("t/s Draft", text)
+        self.assertNotIn("t/sAvg", text)
+        self.assertNotIn("t/sDraft", text)
+        headers = [
+            line for line in text.splitlines()
+            if line.startswith(("Model", "Time"))
+        ]
+        self.assertTrue(headers)
+        self.assertEqual({len(line) for line in headers}, {63})
 
     def test_vllm_renderer_uses_fresh_ollama_history_once(self):
         o_history, v_history = self.histories()
@@ -797,12 +815,19 @@ class RendererTests(unittest.TestCase):
             vllm.render(self.vllm_monitor(v_history))
         text = output.getvalue()
         self.assertIn(
-            "heute ≥0.0030€ · Woche ≥0.0030€ · gesamt ≥0.0030€", text
+            "today ≥0.0030€ · week ≥0.0030€ · total ≥0.0030€", text
         )
         self.assertNotIn("O 0.0010€ +", text)
         self.assertNotIn("9.0000€", text)
-        self.assertNotIn("Ollama Modelle:", text)
+        self.assertNotIn("Ollama models:", text)
         self.assertNotIn("{RST}", text)
+        self.assertIn("Req.   Prompt", text)
+        self.assertNotIn("Req.Prompt", text)
+        headers = [
+            line for line in text.splitlines() if line.startswith("Model")
+        ]
+        self.assertTrue(headers)
+        self.assertEqual({len(line) for line in headers}, {63})
         collector.start.assert_called_once_with()
 
     def test_vllm_renderer_marks_missing_histories(self):
@@ -816,7 +841,7 @@ class RendererTests(unittest.TestCase):
                 mock.patch.object(vllm.sys, "stdout", new=output):
             vllm.render(self.vllm_monitor(history))
         text = output.getvalue()
-        self.assertIn("heute … · Woche … · gesamt …", text)
+        self.assertIn("today … · week … · total …", text)
         self.assertNotIn("O … +", text)
         self.assertNotIn("{RST}", text)
 
@@ -874,8 +899,8 @@ class UsageTrackerTests(unittest.TestCase):
         self.assertAlmostEqual(tracker.today(date)["eur"], expected)
         self.assertAlmostEqual(tracker.history()["total"]["eur"], expected)
 
-        # Ein neuer Tracker setzt genau an diesem Snapshot an und zählt den
-        # bereits bilanziierten Zeitraum nicht noch einmal.
+        # A new tracker resumes at this snapshot and does not count the
+        # already accounted period again.
         restored = vllm.UsageTracker(state=copy.deepcopy(tracker.history()))
         third = self.timestamp(20, 12, 2)
         restored.add(
@@ -1005,20 +1030,46 @@ class BackendSwitchTests(unittest.TestCase):
 
 class InteractiveSwitchTests(unittest.TestCase):
     def test_key_bindings_require_two_key_combinations(self):
-        self.assertEqual(main.key_action("\x0f"), "ollama")  # Strg+O
-        self.assertEqual(main.key_action("\x16"), "vllm")  # Strg+V
+        self.assertEqual(main.key_action("\x0f"), "ollama")  # Ctrl+O
+        self.assertEqual(main.key_action("\x16"), "vllm")  # Ctrl+V
         for key in ("o", "O", "v", "V"):
             self.assertIsNone(main.key_action(key))
         for key in ("q", "Q"):
             self.assertEqual(main.key_action(key), "quit")
         self.assertIsNone(main.key_action(None))
 
-    def test_control_hint_names_only_switch_combinations(self):
+    def test_control_hint_names_switch_and_quit_keys(self):
         hint = common.control_hint()
         self.assertTrue(hint.startswith(common.HINT))
-        self.assertIn("Strg+O", hint)
-        self.assertIn("Strg+V", hint)
-        self.assertNotIn("Beenden", hint)
+        self.assertIn("Ctrl+O", hint)
+        self.assertIn("Ctrl+V", hint)
+        self.assertIn("Q=Quit", hint)
+
+    def test_once_run_uses_plain_output(self):
+        backend = mock.Mock()
+        backend.name = "vllm"
+        backend.failed = False
+        terminal = mock.MagicMock()
+        output = io.StringIO()
+        with mock.patch.object(main, "TerminalInput", return_value=terminal), \
+                mock.patch.object(main.sys, "stdout", new=output):
+            result = main.run(backend, once=True, interactive=True)
+        self.assertEqual(result, 0)
+        backend.render.assert_called_once_with(plain=True)
+        terminal.__enter__.assert_called_once_with()
+        terminal.close.assert_called_once_with()
+        self.assertNotIn("\x1b", output.getvalue())
+
+    def test_redirected_output_also_uses_plain_mode(self):
+        backend = mock.Mock()
+        backend.name = "ollama"
+        output = io.StringIO()
+        with mock.patch.object(main, "read_key", return_value="q"), \
+                mock.patch.object(main.sys, "stdout", new=output):
+            result = main.run(backend, interactive=True)
+        self.assertEqual(result, 0)
+        backend.render.assert_called_once_with(plain=True)
+        self.assertNotIn("\x1b", output.getvalue())
 
     def test_run_returns_switch_request_after_cleanup(self):
         backend = mock.Mock()
@@ -1058,7 +1109,7 @@ class InteractiveSwitchTests(unittest.TestCase):
             [mock.call("vllm", "http://vllm"), mock.call("ollama", "http://vllm")],
         )
         switch.assert_called_once_with("ollama")
-        self.assertEqual(run.call_args_list[1].kwargs["notice"], "Backend ollama aktiv")
+        self.assertEqual(run.call_args_list[1].kwargs["notice"], "Backend ollama active")
 
     def test_failed_interactive_switch_keeps_current_view(self):
         with mock.patch.object(main, "make_backend") as make, \
@@ -1066,7 +1117,7 @@ class InteractiveSwitchTests(unittest.TestCase):
                     main, "run", side_effect=[main.SwitchRequest("ollama"), 0]
                 ) as run, \
                 mock.patch.object(
-                    main, "switch_backend", side_effect=RuntimeError("Sperre aktiv")
+                    main, "switch_backend", side_effect=RuntimeError("Lock active")
                 ), \
                 mock.patch.object(main.sys, "stdout", new=io.StringIO()):
             result = main.run_monitor("vllm", "http://vllm")
@@ -1075,7 +1126,7 @@ class InteractiveSwitchTests(unittest.TestCase):
             make.call_args_list,
             [mock.call("vllm", "http://vllm"), mock.call("vllm", "http://vllm")],
         )
-        self.assertIn("Sperre aktiv", run.call_args_list[1].kwargs["notice"])
+        self.assertIn("Lock active", run.call_args_list[1].kwargs["notice"])
 
     def test_terminal_input_restores_saved_settings(self):
         terminal = main.TerminalInput()
@@ -1087,6 +1138,18 @@ class InteractiveSwitchTests(unittest.TestCase):
 
 
 class BackendDetectionTests(unittest.TestCase):
+    def test_help_documents_examples_keys_and_environment(self):
+        output = io.StringIO()
+        with mock.patch.object(main.sys, "stdout", new=output), \
+                self.assertRaises(SystemExit) as raised:
+            main.main(["--help"])
+        self.assertEqual(raised.exception.code, 0)
+        text = output.getvalue()
+        self.assertIn("llm-top switch {ollama,vllm}", text)
+        self.assertIn("Ctrl+O", text)
+        self.assertIn("Q / Ctrl+C", text)
+        self.assertIn("VLLM_API_KEY", text)
+
     def test_detects_only_vllm(self):
         with mock.patch.object(main, "vllm_reachable", return_value=True), \
                 mock.patch.object(main, "ollama_reachable", return_value=False):

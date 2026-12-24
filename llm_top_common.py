@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
-"""Gemeinsame Anzeige- und Formatierungsfunktionen für llm-top.
+"""Shared display and formatting functions for llm-top.
 
-Die beiden Backends liefern unterschiedliche Metriken. Diese Modul enthält nur
-Code, der für beide Ansichten gleich ist: Systemwerte, Modellnamen, Preise und
-Terminalformatierungen.
+The two backends provide different metrics. This module contains only code
+shared by both views: system values, model names, prices, and terminal formatting.
 """
 import datetime as dt
 import fcntl
@@ -11,13 +10,14 @@ import json
 import os
 import re
 import subprocess
+import sys
 import tempfile
 import time
 
 
-# Referenzpreise in EUR pro eine Million Tokens (Input, Output).
-# Die bisherigen USD-Werte wurden mit dem aus dem Preis-Screenshot ersichtlichen
-# Kurs 1 USD = 0,85 EUR umgerechnet. Mistral 5 Nano steht direkt in EUR.
+# Reference prices in EUR per million tokens (input, output).
+# The previous USD values were converted using the exchange rate visible in the
+# price screenshot: 1 USD = 0.85 EUR. Mistral 5 Nano is listed directly in EUR.
 USD_TO_EUR = 0.85
 _USD_PRICES = {
     "qwen4:35b-a3b": (0.06, 0.36),
@@ -37,7 +37,7 @@ PRICES = {
     key: tuple(value * USD_TO_EUR for value in prices)
     for key, prices in _USD_PRICES.items()
 }
-# Mistral 5 Nano / NemoChonk Nano, EUR pro eine Million Tokens.
+# Mistral 5 Nano / NemoChonk Nano, EUR per million tokens.
 PRICES["nemochonk-nano"] = (0.08925, 0.255)
 CACHED_PRICES = {"nemochonk-nano": 0.010625}
 
@@ -46,17 +46,41 @@ DIM, BOLD, GRN, YEL, CYN, RED, RST = (
     "\033[31m", "\033[0m",
 )
 LIGHT_GRN, LIGHT_RED = "\033[92m", "\033[91m"
-# Dunkelgrau nur für die URL-/Backend-Zeile und den Switch-Hinweis.
+# Dark gray is used only for the URL/backend line and the switch hint.
 HINT = "\033[90m"
 
 
 def control_hint():
-    """Kompakten, dunkelgrau gehaltenen Hinweis mit beiden Combos liefern."""
-    return f"{HINT}Strg+O=Ollama  Strg+V=vLLM{RST}"
+    """Show the backend-switch and quit key combinations."""
+    return f"{HINT}Ctrl+O=Ollama  Ctrl+V=vLLM  Q=Quit{RST}"
+
+
+ANSI_ESCAPE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+
+
+def write_frame(lines, plain=False):
+    """Write a view interactively or as plain text lines.
+
+    ``plain`` is important for ``--once``, even when stdout is attached to a
+    terminal. For redirected output, colors and cursor control codes are also
+    removed so logs and downstream processing remain clean.
+    """
+    try:
+        is_terminal = sys.stdout.isatty()
+    except (OSError, ValueError):
+        is_terminal = False
+    if plain or not is_terminal:
+        text = "\n".join(ANSI_ESCAPE.sub("", line) for line in lines)
+        sys.stdout.write(text + "\n")
+    else:
+        sys.stdout.write(
+            "\033[H" + "\033[K\n".join(lines) + "\033[K\n\033[0m\033[J"
+        )
+    sys.stdout.flush()
 
 
 def base_name(name):
-    """Hugging-Face- und Ollama-Registry-Namen vereinfachen."""
+    """Simplify Hugging Face and Ollama registry names."""
     registry = re.match(
         r"^registry\.ollama\.ai/(?:[^/]+/)*(.+)$", name, re.I
     )
@@ -71,13 +95,13 @@ def base_name(name):
 
 
 def _price_names(name):
-    """Mögliche Schlüssel ohne Registry- beziehungsweise Namespace-Präfix."""
+    """Return possible keys without registry or namespace prefixes."""
     normalized = base_name(name).lower()
     return normalized, normalized.rsplit("/", 1)[-1]
 
 
 def short(name):
-    """Einen Modellnamen für eine schmale Terminalspalte verkürzen."""
+    """Shorten a model name for a narrow terminal column."""
     base, _, tag = base_name(name).partition(":")
     tag = "" if tag == "latest" else tag.split("-")[0]
     parts = base.split("-")
@@ -89,7 +113,7 @@ def short(name):
 
 
 def price_of(name):
-    """Den hinterlegten Preis für einen Modellnamen Präfix finden."""
+    """Find the configured price for a model name prefix."""
     for normalized in _price_names(name):
         for key, prices in PRICES.items():
             if normalized.startswith(key.lower()):
@@ -98,7 +122,7 @@ def price_of(name):
 
 
 def cached_price_of(name):
-    """Den Preis für gecachte Input-Tokens, falls hinterlegt."""
+    """Return the configured cached-input token price, if available."""
     for normalized in _price_names(name):
         for key, price in CACHED_PRICES.items():
             if normalized.startswith(key.lower()):
@@ -107,11 +131,11 @@ def cached_price_of(name):
 
 
 def token_cost(prompt, generation, prices, cached_price=None, cached_prompt=0):
-    """API-Gegenwert in EUR für Tokenzahlen oder Token-Raten berechnen.
+    """Calculate the API equivalent in EUR for token counts or token rates.
 
-    ``cached_prompt`` ist ein Teil von ``prompt``. Fehlt eine Cache-Metrik,
-    wird sie als null behandelt. Bei vorhandenen gecachten Tokens ohne
-    hinterlegten Cache-Preis ist der Wert unbekannt und wird nicht geschätzt.
+    ``cached_prompt`` is part of ``prompt``. A missing cache metric is treated
+    as zero. If cached tokens exist without a configured cache price, the cost
+    is unknown and is not estimated.
     """
     if prices is None or prompt is None or generation is None:
         return None
@@ -129,7 +153,7 @@ def token_cost(prompt, generation, prices, cached_price=None, cached_prompt=0):
 
 
 def ram():
-    """((benutzter RAM in GB), (gesamter RAM in GB))."""
+    """Return ((used RAM in GB), (total RAM in GB))."""
     values = {}
     with open("/proc/meminfo") as handle:
         for line in handle:
@@ -145,7 +169,7 @@ _gpu = {"time": 0.0, "value": None}
 
 
 def gpu():
-    """GPU-Temperatur, Auslastung, Leistung und Takt über nvidia-smi lesen."""
+    """Read GPU temperature, utilization, power, and clock via nvidia-smi."""
     if time.time() - _gpu["time"] > 2:
         _gpu["time"] = time.time()
         try:
@@ -197,7 +221,7 @@ def _default_iface():
 
 
 def net():
-    """Geglättete Rx-/Tx-Rate des Defaultroute-Interfaces liefern."""
+    """Return the smoothed Rx/Tx rate of the default-route interface."""
     now = time.time()
     try:
         current = {}
@@ -248,19 +272,19 @@ def net():
 
 
 def byte_rate(value):
-    """Eine Byte-Rate lesbar formatieren."""
+    """Format a byte rate for display."""
     for unit in ("B", "KiB", "MiB", "GiB"):
         if value < 1024 or unit == "GiB":
             return f"{value:.0f} {unit}/s" if unit == "B" else f"{value:.1f} {unit}/s"
         value /= 1024.0
 
 
-# Der Ollama-Originalcode verwendet diesen Namen; beide Bezeichnungen sind gleich.
+# The original Ollama code uses this name; both names are equivalent.
 rate_fmt = byte_rate
 
 
 def tok(value):
-    """Tokenzahlen kompakt formatieren."""
+    """Format token counts compactly."""
     value = int(round(value))
     if value >= 1000000:
         return f"{value / 1000000:.1f}M"
@@ -270,13 +294,13 @@ def tok(value):
 
 
 def bar(percent, width=10):
-    """Einen farblich nutzbaren Fortschrittsbalken ohne ANSI Codes erzeugen."""
+    """Return a progress bar without ANSI codes."""
     filled = int(round(max(0, min(1, percent)) * width))
     return "█" * filled + "░" * (width - filled)
 
 
 def eur(value):
-    """Einen Eurobetrag kompakt formatieren."""
+    """Format a euro amount compactly."""
     return f"{value:.4f}€" if value < 1 else f"{value:.2f}€"
 
 
@@ -284,19 +308,19 @@ USAGE_KEYS = ("n", "in", "out", "eur", "unpriced", "unknown", "incomplete")
 
 
 def empty_usage():
-    """Leere Zähler für eine fragt-, modell- oder zeitraumbezogene Auswertung."""
+    """Return empty counters for a request, model, or time-period summary."""
     return {key: 0.0 if key == "eur" else 0 for key in USAGE_KEYS}
 
 
 def add_usage(target, source):
-    """Alle Zähler einer Quelle zu einer Zielsumme addieren."""
+    """Add all counters from a source to a target sum."""
     for key in USAGE_KEYS:
         target[key] = target.get(key, 0) + source.get(key, 0)
     return target
 
 
 def state_path(name):
-    """Pfad für eine kleine, nicht sensible llm-top-Historie im XDG-State."""
+    """Return the path for a small, non-sensitive llm-top history in XDG state."""
     root = os.environ.get(
         "LLM_TOP_STATE_DIR", os.path.expanduser("~/.local/state/llm-top")
     )
@@ -304,7 +328,7 @@ def state_path(name):
 
 
 def load_state(name):
-    """Einen zuvor gespeicherten Statistikstand lesen; beschädigte Daten ignorieren."""
+    """Read previously saved statistics and ignore corrupt data."""
     try:
         with open(state_path(name), encoding="utf-8") as handle:
             value = json.load(handle)
@@ -314,7 +338,7 @@ def load_state(name):
 
 
 def save_state(name, value):
-    """Statistik atomar speichern, damit ein Neustart kein JSON-Teilstand übernimmt."""
+    """Save statistics atomically so a restart cannot load partial JSON."""
     path = state_path(name)
     directory = os.path.dirname(path)
     os.makedirs(directory, mode=0o700, exist_ok=True)
@@ -334,7 +358,7 @@ def save_state(name, value):
 
 
 def boot_time():
-    """Unix-Zeitstempel des aktuellen Systemstarts, falls lesbar."""
+    """Return the current system boot's Unix timestamp, if readable."""
     try:
         with open("/proc/stat", encoding="utf-8") as handle:
             for line in handle:
@@ -346,7 +370,7 @@ def boot_time():
 
 
 def load_current_state(name):
-    """Nur einen persistent gespeicherten Stand des aktuellen PGX-Boots laden."""
+    """Load only the persisted state for the current PGX boot."""
     value = load_state(name)
     boot = boot_time()
     if value and boot is not None and value.get("boot") != boot:
@@ -392,11 +416,11 @@ def _boot_label(value):
 
 
 def usage_notes(usage):
-    """Kurze Hinweise auf nicht bewertbare Requests für eine Anzeige."""
+    """Return short notes about requests that cannot be priced."""
     notes = []
     for key, label in (
-        ("unpriced", "o. Preis"), ("unknown", "Modell unbekannt"),
-        ("incomplete", "unvollständig"),
+        ("unpriced", "no price"), ("unknown", "unknown model"),
+        ("incomplete", "incomplete"),
     ):
         value = int(round(usage.get(key, 0) or 0))
         if value:
@@ -405,7 +429,7 @@ def usage_notes(usage):
 
 
 def _vllm_has_snapshots(history):
-    """Ob für vLLM überhaupt Messpunkte und damit Deltas vorliegen."""
+    """Return whether vLLM has measurement points and therefore deltas."""
     if not isinstance(history, dict):
         return False
     coverage = history.get("coverage") or {}
@@ -416,18 +440,18 @@ def _vllm_has_snapshots(history):
 
 
 def _history_available(history, vllm_backend=False):
-    """Ob ein Backend einen verwertbaren persistent gespeicherten Stand hat."""
+    """Return whether a backend has a usable persisted state."""
     if not isinstance(history, dict) or not history:
         return False
-    # Ein vLLM-Stand ohne Snapshot ist nur eine leere Baseline. Sein EUR-Wert
-    # darf deshalb nicht wie eine gemessene Null oder eine Rückrechnung aussehen.
+    # A vLLM state without a snapshot is only an empty baseline. Its EUR value
+    # must therefore not look like a measured zero or a recalculation.
     if vllm_backend and "coverage" in history and not _vllm_has_snapshots(history):
         return False
     return True
 
 
 def _day_usage(history, dates=None):
-    """Summe der Tageswerte; ``dates=None`` meint alle gespeicherten Tage."""
+    """Sum daily values; ``dates=None`` means all stored days."""
     result = empty_usage()
     if not isinstance(history, dict):
         return result
@@ -447,7 +471,7 @@ def _day_usage(history, dates=None):
 
 
 def _coverage_gaps(history):
-    """Lücken aus der globalen vLLM-Abdeckungsstatistik zählen."""
+    """Count gaps in the global vLLM coverage statistics."""
     if not isinstance(history, dict) or not _vllm_has_snapshots(history):
         return 0
     coverage = history.get("coverage") or {}
@@ -466,7 +490,7 @@ def _coverage_gaps(history):
 
 
 def _period_gaps(history, dates=None):
-    """Anzahl der bekannten nicht zuordenbaren Perioden in einem Zeitraum."""
+    """Count known unassignable periods in a time period."""
     if not isinstance(history, dict):
         return 0
     day_gaps = history.get("day_gaps") or {}
@@ -480,29 +504,28 @@ def _period_gaps(history, dates=None):
                 continue
             if dates is None or day in dates:
                 result += count
-    # Ältere Stände können Lücken nur in coverage speichern. Nur verwenden,
-    # wenn keine Tageslücken vorhanden sind, damit nichts doppelt gezählt wird.
+    # Older states can store gaps only in coverage. Use them only when no
+    # day-level gaps exist so nothing is counted twice.
     if not result and dates is None:
         result = _coverage_gaps(history)
     return result
 
 
 def _cost_amount(usage, available, partial):
-    """Einen EUR-Wert ohne Backend- oder Lückenberechnung formatieren."""
+    """Format a EUR value without backend or gap calculations."""
     if not available:
         return "…"
     amount = eur(usage["eur"])
-    # >= ist eine bekannte Untergrenze, kein geschätzter Fehlwert.
+    # >= is a known lower bound, not an estimated error value.
     return "≥" + amount if partial else amount
 
 
 def cost_summary(ollama_history=None, vllm_history=None, now=None):
-    """Eine gemeinsame EUR-Zeile für Heute, ISO-Woche und Boot-Teilsumme.
+    """Return a shared EUR line for today, the ISO week, and boot subtotal.
 
-    Heute und Woche summieren nur tageweise zuordenbare Werte aus **beiden**
-    Backends. ``gesamt`` verwendet die Gesamtteilsummen des aktuellen PGX-Boots.
-    Mitternachts- und Messlücken werden nicht aufgeteilt oder hochgerechnet;
-    ``≥`` macht die bekannte Untergrenze sichtbar.
+    Today and week sum only values assignable to individual days from **both**
+    backends. ``total`` uses the subtotal for the current PGX boot. Midnight and
+    measurement gaps are not split or extrapolated; ``≥`` shows a known lower bound.
     """
     now = time.time() if now is None else now
     today = dt.datetime.fromtimestamp(now).date()
@@ -536,9 +559,9 @@ def cost_summary(ollama_history=None, vllm_history=None, now=None):
         add_usage(usage, v_usage)
         gaps = _period_gaps(ollama_history, dates)
         gaps += _period_gaps(vllm_history, dates)
-        # Für eine einzelne Periode sind nur Tageslücken zuweisbar.
-        # Bleiben globale vLLM-Lücken ohne Tageszuordnung, ist die Summe ebenso
-        # nur eine Untergrenze; die mögliche Lücke wird nicht geschätzt.
+        # Only day-level gaps can be assigned to a single period.
+        # If global vLLM gaps have no day assignment, the sum is also only a
+        # lower bound; the possible gap is not estimated.
         unassigned_gaps = (
             dates is not None and not gaps
             and (_coverage_gaps(ollama_history) + _coverage_gaps(vllm_history) > 0)
@@ -554,22 +577,22 @@ def cost_summary(ollama_history=None, vllm_history=None, now=None):
 
     parts = []
     for label, dates, total in (
-        ("heute", {today}, False),
-        ("Woche", week_dates, False),
-        # Die vorhandene Historie ist bewusst auf den aktuellen Boot begrenzt.
-        ("gesamt", None, True),
+        ("today", {today}, False),
+        ("week", week_dates, False),
+        # Existing history is intentionally limited to the current boot.
+        ("total", None, True),
     ):
         usage, partial = values(dates, total)
         if total:
-            # Auch ohne erkennbare Messlücke ist dies nur die bekannte Boot-
-            # Teilsumme, nie eine behauptete Vollständigkeit über frühere Boots.
+            # Even without a visible measurement gap, this is only the known
+            # boot subtotal, never a claim of completeness for earlier boots.
             partial = True
         parts.append(f"{label} {_cost_amount(usage, available, partial)}")
     return [" · ".join(parts)]
 
 
 def history_summary(ollama_history=None, vllm_history=None, details=False, now=None):
-    """Kompatibler Wrapper; Details nur auf ausdrücklichen Wunsch."""
+    """Compatibility wrapper; show details only when explicitly requested."""
     lines = cost_summary(ollama_history, vllm_history, now=now)
     if details:
         lines.extend(history_details(ollama_history, vllm_history))
@@ -577,38 +600,38 @@ def history_summary(ollama_history=None, vllm_history=None, details=False, now=N
 
 
 def history_details(ollama_history=None, vllm_history=None):
-    """Alle gespeicherten Modell- und Tageswerte für eine ausführliche Ausgabe."""
+    """Return all stored model and daily values for detailed output."""
     lines = []
     for label, candidate in (("Ollama", ollama_history), ("vLLM", vllm_history)):
         if not isinstance(candidate, dict):
             continue
         models = candidate.get("models") or {}
         if models:
-            lines.append(f"{label} Modelle:")
+            lines.append(f"{label} models:")
             for name, usage in sorted(models.items()):
                 text = (
                     f"  {name}: {eur(usage.get('eur', 0))} · "
-                    f"{int(round(usage.get('n', 0)))} Anfr. · "
+                    f"{int(round(usage.get('n', 0)))} req. · "
                     f"{tok(usage.get('in', 0))} In · {tok(usage.get('out', 0))} Out"
                 )
                 notes = usage_notes(usage)
                 lines.append(text + (f" · {notes}" if notes else ""))
         days = candidate.get("days") or {}
         if days:
-            lines.append(f"{label} Tage:")
+            lines.append(f"{label} days:")
             for date, usage in sorted(days.items()):
                 text = (
                     f"  {date}: {eur(usage.get('eur', 0))} · "
-                    f"{int(round(usage.get('n', 0)))} Anfr. · "
+                    f"{int(round(usage.get('n', 0)))} req. · "
                     f"{tok(usage.get('in', 0))} In · {tok(usage.get('out', 0))} Out"
                 )
                 notes = usage_notes(usage)
                 lines.append(text + (f" · {notes}" if notes else ""))
         day_gaps = candidate.get("day_gaps") or {}
         if day_gaps:
-            lines.append(f"{label} Messlücken:")
+            lines.append(f"{label} measurement gaps:")
             for date, count in sorted(day_gaps.items()):
-                lines.append(f"  {date}: {int(count)} nicht zuordenbare Periode(n)")
+                lines.append(f"  {date}: {int(count)} unassignable period(s)")
     return lines
 
 
@@ -616,7 +639,7 @@ _service_status = {"time": 0.0, "value": None}
 
 
 def _wechsel_lock_active():
-    """Prüfen, ob eines der vLLM-Startskripte den Modellwechsel sperrt."""
+    """Check whether a vLLM start script is blocking a model switch."""
     path = os.path.expanduser("~/vllm/.wechsel.lock")
     if not os.path.exists(path):
         return False
@@ -633,14 +656,14 @@ def _wechsel_lock_active():
 
 
 def ollama_service_status():
-    """Ollama-Sperre oder pausierten Ollama-Betrieb durch vLLM anzeigen."""
+    """Show an Ollama lock or paused Ollama service during a vLLM switch."""
     now = time.monotonic()
     if now - _service_status["time"] < 5:
         return _service_status["value"]
     _service_status["time"] = now
     status = None
     if _wechsel_lock_active():
-        status = "Ollama-Sperre aktiv · Modellwechsel läuft"
+        status = "Ollama lock active · model switch in progress"
     else:
         try:
             ollama_active = subprocess.run(
@@ -657,7 +680,7 @@ def ollama_service_status():
                     timeout=3,
                 ).stdout.splitlines()
                 if {"vllm", "nemochonk"}.intersection(containers):
-                    status = "Ollama pausiert · vLLM-Container aktiv"
+                    status = "Ollama paused · vLLM container active"
         except (OSError, subprocess.SubprocessError):
             pass
     _service_status["value"] = status
@@ -665,14 +688,14 @@ def ollama_service_status():
 
 
 def system_header(title, model_gb=None):
-    """Die gemeinsame Kopfzeile mit Uhrzeit, RAM, Netz und GPU erzeugen."""
+    """Create the shared header with time, RAM, network, and GPU values."""
     lines = [f"{BOLD}{title}{RST}  {time.strftime('%H:%M:%S')}"]
     try:
         used, total = ram()
         percent = used / total
         color = GRN if percent < 0.75 else YEL if percent < 0.9 else RED
         model_text = (
-            f"  Modelle {model_gb:.0f} GB"
+            f"  Models {model_gb:.0f} GB"
             if model_gb is not None else ""
         )
         lines.append(
@@ -703,8 +726,8 @@ def system_header(title, model_gb=None):
         )
     status = ollama_service_status()
     if status:
-        paused = "Ollama pausiert"
-        active = "vLLM-Container aktiv"
+        paused = "Ollama paused"
+        active = "vLLM container active"
         if status == f"{paused} · {active}":
             lines.append(
                 f"{LIGHT_GRN}{active}{RST} · {LIGHT_RED}{paused}{RST}"
