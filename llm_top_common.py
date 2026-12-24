@@ -13,11 +13,12 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections import deque
 
 
 # Reference prices in EUR per million tokens (input, output).
-# The previous USD values were converted using the exchange rate visible in the
-# price screenshot: 1 USD = 0.85 EUR. Mistral 5 Nano is listed directly in EUR.
+# USD list prices are converted using 1 USD = 0.85 EUR. The time-limited
+# Bienenelfe promotion is not included. Mistral 5 Nano uses EUR list prices.
 USD_TO_EUR = 0.85
 _USD_PRICES = {
     "qwen4:35b-a3b": (0.06, 0.36),
@@ -25,7 +26,7 @@ _USD_PRICES = {
     "qwen3-coder-next": (0.12, 0.80),
     "laguna-s-2.1": (0.09, 0.18),
     "inkling-2-mini": (0.15, 0.50),
-    "bienenelfe-1.1": (0.41, 0.78),
+    "bienenelfe-1.1": (0.41, 0.77),
     "gpt-oss:120b": (0.15, 0.60),
     "nemotron-3.5-super:120b": (0.20, 0.50),
     "mistral-small-4": (0.15, 0.60),
@@ -37,9 +38,9 @@ PRICES = {
     key: tuple(value * USD_TO_EUR for value in prices)
     for key, prices in _USD_PRICES.items()
 }
-# Mistral 5 Nano / NemoChonk Nano, EUR per million tokens.
-PRICES["nemochonk-nano"] = (0.08925, 0.255)
-CACHED_PRICES = {"nemochonk-nano": 0.010625}
+# Mistral 5 Nano / NemoChonk Nano, official rounded EUR list prices.
+PRICES["nemochonk-nano"] = (0.0892, 0.255)
+CACHED_PRICES = {"nemochonk-nano": 0.0106}
 
 DIM, BOLD, GRN, YEL, CYN, RED, RST = (
     "\033[2m", "\033[1m", "\033[32m", "\033[33m", "\033[36m",
@@ -51,8 +52,8 @@ HINT = "\033[90m"
 
 
 def control_hint():
-    """Show the backend-switch and quit key combinations."""
-    return f"{HINT}Ctrl+O=Ollama  Ctrl+V=vLLM  Q=Quit{RST}"
+    """Show the menu navigation and quit key combinations."""
+    return f"{HINT}←=Menu  Q=Quit{RST}"
 
 
 ANSI_ESCAPE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
@@ -165,13 +166,182 @@ def ram():
     )
 
 
-_gpu = {"time": 0.0, "value": None}
+TEMPERATURE_WINDOW = 30 * 60
+TEMPERATURE_WIDTH = 56
+TEMPERATURE_HEIGHT = 6
+TEMPERATURE_BACKGROUND = "\033[48;2;25;31;41m"
+SPARK_CHARS = "▁▂▃▄▅▆▇█"
+
+GRAPH_WIDTH_MIN = 8
+GRAPH_WIDTH_MAX = 96
+GRAPH_WIDTH_STEP = 4
+GRAPH_HEIGHT_MIN = 2
+GRAPH_HEIGHT_MAX = 12
+
+
+class DisplaySettings:
+    """Session-only display settings shared by both backend views."""
+
+    def __init__(self):
+        self.graph_width = TEMPERATURE_WIDTH
+        self.graph_height = TEMPERATURE_HEIGHT
+        self.graph_visible = True
+
+    def change_width(self, direction):
+        """Change the graph width by one step, clamped to a usable range."""
+        self.graph_width = max(
+            GRAPH_WIDTH_MIN,
+            min(
+                GRAPH_WIDTH_MAX,
+                self.graph_width + direction * GRAPH_WIDTH_STEP,
+            ),
+        )
+
+    def change_height(self, direction):
+        """Change the graph height by one row, clamped to a usable range."""
+        self.graph_height = max(
+            GRAPH_HEIGHT_MIN,
+            min(GRAPH_HEIGHT_MAX, self.graph_height + direction),
+        )
+
+    def toggle_graph(self):
+        self.graph_visible = not self.graph_visible
+
+
+# This deliberately lives in memory only. It survives backend switches within
+# one llm-top process, but is not written to the XDG state directory.
+display = DisplaySettings()
+
+_gpu = {"time": 0.0, "value": None, "temperatures": deque()}
+
+
+def _temperature_points(samples, now):
+    """Filter and sort the measurements belonging to the visible window."""
+    cutoff = now - TEMPERATURE_WINDOW
+    points = sorted(
+        (timestamp, temperature)
+        for timestamp, temperature in samples
+        if temperature is not None
+        and cutoff <= timestamp <= now
+    )
+    if not points:
+        return [], None, None
+    return (
+        points,
+        min(value for _, value in points),
+        max(value for _, value in points),
+    )
+
+
+def _temperature_values(points, count):
+    """Interpolate measurements on an evenly spaced pixel grid."""
+    if count <= 0:
+        return []
+    if len(points) == 1 or points[0][0] == points[-1][0]:
+        return [points[0][1]] * count
+
+    start = points[0][0]
+    end = points[-1][0]
+    values = []
+    right = 0
+    for column in range(count):
+        fraction = column / (count - 1) if count > 1 else 1.0
+        at = start + (end - start) * fraction
+        while right < len(points) and points[right][0] < at:
+            right += 1
+        if right == 0:
+            value = points[0][1]
+        elif right == len(points):
+            value = points[-1][1]
+        else:
+            left = right - 1
+            t0, value0 = points[left]
+            t1, value1 = points[right]
+            if at <= t0:
+                value = value0
+            elif t1 == t0:
+                value = value1
+            else:
+                value = value0 + (value1 - value0) * (at - t0) / (t1 - t0)
+        values.append(value)
+    return values
+
+
+def temperature_graph(samples, now, width=TEMPERATURE_WIDTH):
+    """Return a sparkline for at most 30 minutes with visible samples."""
+    if width <= 0:
+        return "", None, None
+    points, low, high = _temperature_points(samples, now)
+    if not points:
+        return "", None, None
+    if low == high or points[-1][0] == points[0][0]:
+        return "▄" * width, low, high
+
+    # Keep the original sparkline API for callers that only need one row.
+    scale = len(SPARK_CHARS) - 1
+    graph = []
+    for value in _temperature_values(points, width):
+        index = min(scale, int((value - low) / (high - low) * scale))
+        graph.append(SPARK_CHARS[index])
+    return "".join(graph), low, high
+
+
+def temperature_graph_rows(
+    samples, now, width=TEMPERATURE_WIDTH, height=TEMPERATURE_HEIGHT
+):
+    """Return a thin dotted line on the terminal character grid."""
+    if width <= 0 or height <= 0:
+        return [], None, None
+    points, low, high = _temperature_points(samples, now)
+    if not points:
+        return [], low, high
+
+    values = _temperature_values(points, width)
+    if low == high:
+        # Keep a constant temperature visible as a dotted horizontal line.
+        ys = [height // 2] * width
+    else:
+        ys = [
+            round((high - value) / (high - low) * (height - 1))
+            for value in values
+        ]
+
+    # Connect adjacent measurements with a Bresenham path. Each cell contains
+    # at most one small dot, so steep sections stay thin and font-independent.
+    path = [(0, ys[0])]
+    for x in range(1, width):
+        x0, y0 = x - 1, ys[x - 1]
+        x1, y1 = x, ys[x]
+        dx = abs(x1 - x0)
+        dy = -abs(y1 - y0)
+        sy = 1 if y0 < y1 else -1
+        error = dx + dy
+        while True:
+            if path[-1] != (x0, y0):
+                path.append((x0, y0))
+            if x0 == x1 and y0 == y1:
+                break
+            doubled = 2 * error
+            if doubled >= dy:
+                error += dy
+                x0 += 1
+            if doubled <= dx:
+                error += dx
+                y0 += sy
+        if path[-1] != (x1, y1):
+            path.append((x1, y1))
+
+    grid = [[" " for _ in range(width)] for _ in range(height)]
+    for x, y in path:
+        grid[y][x] = "·"
+    return ["".join(row).rstrip() for row in grid], low, high
 
 
 def gpu():
-    """Read GPU temperature, utilization, power, and clock via nvidia-smi."""
-    if time.time() - _gpu["time"] > 2:
-        _gpu["time"] = time.time()
+    """Read GPU values and store temperature for the 30-minute history."""
+    now = time.time()
+    if now - _gpu["time"] > 2:
+        _gpu["time"] = now
         try:
             output = subprocess.run(
                 [
@@ -191,8 +361,15 @@ def gpu():
                 except ValueError:
                     values.append(None)
             _gpu["value"] = values
+            if values and values[0] is not None:
+                _gpu["temperatures"].append((now, values[0]))
         except (OSError, subprocess.SubprocessError, IndexError):
             _gpu["value"] = None
+    while (
+        _gpu["temperatures"]
+        and now - _gpu["temperatures"][0][0] > TEMPERATURE_WINDOW
+    ):
+        _gpu["temperatures"].popleft()
     return _gpu["value"]
 
 
@@ -370,12 +547,13 @@ def boot_time():
 
 
 def load_current_state(name):
-    """Load only the persisted state for the current PGX boot."""
-    value = load_state(name)
-    boot = boot_time()
-    if value and boot is not None and value.get("boot") != boot:
-        return {}
-    return value
+    """Load persisted history without discarding totals from older boots.
+
+    ``boot`` describes the validity of a backend's last measurement snapshot;
+    it is not a filter for the durable EUR history. Backends which can calculate
+    deltas must clear an old snapshot when the boot changes.
+    """
+    return load_state(name)
 
 
 def _source_usage(history):
@@ -724,6 +902,51 @@ def system_header(title, model_gb=None):
             f"{f'{power:.0f}' if power is not None else '–':>4} W  "
             f"{f'{mhz:.0f}' if mhz is not None else '–':>5} MHz"
         )
+        if temperature is not None and display.graph_visible:
+            graph, low, high = temperature_graph_rows(
+                _gpu["temperatures"],
+                time.time(),
+                width=display.graph_width,
+                height=display.graph_height,
+            )
+            if graph:
+                range_text = (
+                    f"Min/Max {low:.0f} °C" if low == high
+                    else f"Min/Max {low:.0f}–{high:.0f} °C"
+                )
+                lines.append(
+                    f"{DIM}GPU history{RST}  30 min  {range_text}"
+                )
+                scale_labels = [""] * len(graph)
+                if low == high:
+                    scale_labels[len(graph) // 2] = f"{low:.0f} °C"
+                elif len(graph) == 1:
+                    scale_labels[0] = f"{low:.0f}–{high:.0f} °C"
+                else:
+                    scale_labels[0] = f"{high:.0f} °C"
+                    scale_labels[-1] = f"{low:.0f} °C"
+                    middle = len(graph) // 2
+                    if middle not in (0, len(graph) - 1):
+                        scale_labels[middle] = f"{(low + high) / 2:.0f} °C"
+                label_width = max(len(label) for label in scale_labels)
+                scale_prefix = " " * (label_width + 1)
+                lines.append(
+                    f"{TEMPERATURE_BACKGROUND}{HINT}{scale_prefix}┌"
+                    f"{'─' * display.graph_width}┐{RST}"
+                )
+                for index, row in enumerate(graph):
+                    label = scale_labels[index]
+                    lines.append(
+                        f"{TEMPERATURE_BACKGROUND}{HINT}"
+                        f"{label:>{label_width}} │{RST}"
+                        f"{TEMPERATURE_BACKGROUND}{LIGHT_GRN}"
+                        f"{row:<{display.graph_width}}{RST}"
+                        f"{TEMPERATURE_BACKGROUND}{HINT}│{RST}"
+                    )
+                lines.append(
+                    f"{TEMPERATURE_BACKGROUND}{HINT}{scale_prefix}└"
+                    f"{'─' * display.graph_width}┘{RST}"
+                )
     status = ollama_service_status()
     if status:
         paused = "Ollama paused"

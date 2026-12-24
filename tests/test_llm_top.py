@@ -5,6 +5,7 @@ import pathlib
 import sys
 import time
 import unittest
+from collections import deque
 from unittest import mock
 
 
@@ -32,12 +33,12 @@ class CommonTests(unittest.TestCase):
     def test_model_names_and_prices_are_shared(self):
         self.assertEqual(common.short("hf.co/Org/Name-GGUF:Q4_K_M"), "Name")
         self.assertEqual(common.price_of("mistral-small-4-oc"), (0.1275, 0.51))
-        self.assertEqual(common.price_of("nemochonk-nano"), (0.08925, 0.255))
-        self.assertEqual(common.cached_price_of("nemochonk-nano"), 0.010625)
+        self.assertEqual(common.price_of("nemochonk-nano"), (0.0892, 0.255))
+        self.assertEqual(common.cached_price_of("nemochonk-nano"), 0.0106)
         registry = "registry.ollama.ai/library/nemochonk-nano:latest"
         self.assertEqual(common.base_name(registry), "nemochonk-nano:latest")
-        self.assertEqual(common.price_of(registry), (0.08925, 0.255))
-        self.assertEqual(common.cached_price_of(registry), 0.010625)
+        self.assertEqual(common.price_of(registry), (0.0892, 0.255))
+        self.assertEqual(common.cached_price_of(registry), 0.0106)
         self.assertEqual(
             common.price_of("registry.ollama.ai/namespace/mistral-small-4-oc:latest"),
             (0.1275, 0.51),
@@ -45,6 +46,18 @@ class CommonTests(unittest.TestCase):
         self.assertIsNone(common.price_of("unknown-model"))
         self.assertEqual(common.eur(0.5), "0.5000€")
         self.assertEqual(common.eur(1.25), "1.25€")
+
+    def test_graph_defaults_to_56_by_6(self):
+        settings = common.DisplaySettings()
+        self.assertEqual(
+            (settings.graph_width, settings.graph_height), (56, 6)
+        )
+
+    def test_bienenelfe_uses_rounded_list_prices(self):
+        self.assertEqual(common._USD_PRICES["bienenelfe-1.1"], (0.41, 0.77))
+        prices = common.price_of("bienenelfe-1.1")
+        self.assertAlmostEqual(prices[0], 0.3485)
+        self.assertAlmostEqual(prices[1], 0.6545)
 
     def test_plain_frame_removes_terminal_formatting(self):
         output = io.StringIO()
@@ -55,14 +68,14 @@ class CommonTests(unittest.TestCase):
         self.assertEqual(output.getvalue(), "Error\nok\n")
 
     def test_token_cost_separates_cached_input(self):
-        prices = (0.08925, 0.255)
+        prices = (0.0892, 0.255)
         # 1M normal input, 1M cached input, and 1M output.
         self.assertAlmostEqual(
-            common.token_cost(2000000, 1000000, prices, 0.010625, 1000000),
-            0.08925 + 0.010625 + 0.255,
+            common.token_cost(2000000, 1000000, prices, 0.0106, 1000000),
+            0.0892 + 0.0106 + 0.255,
         )
         self.assertIsNone(common.token_cost(2000000, 1000000, prices, None, 1))
-        self.assertIsNone(common.token_cost(2000000, 1000000, None, 0.010625, 0))
+        self.assertIsNone(common.token_cost(2000000, 1000000, None, 0.0106, 0))
 
     def test_cost_summary_combines_backends_and_iso_week(self):
         # Wednesday, 2026-12-23: Monday through Sunday is the ISO week.
@@ -157,6 +170,101 @@ class CommonTests(unittest.TestCase):
             f"{common.LIGHT_GRN}vLLM container active{common.RST} · "
             f"{common.LIGHT_RED}Ollama paused{common.RST}",
         )
+
+
+class TemperatureGraphTests(unittest.TestCase):
+    def test_graph_covers_only_the_last_thirty_minutes(self):
+        graph, low, high = common.temperature_graph(
+            [(-1, 100), (0, 60), (900, 70), (1800, 80), (1801, 90)],
+            now=1800,
+            width=3,
+        )
+        self.assertEqual(graph, "▁▄█")
+        self.assertEqual((low, high), (60, 80))
+
+    def test_constant_temperature_remains_visible(self):
+        graph, low, high = common.temperature_graph(
+            [(1799, 63)], now=1800, width=3
+        )
+        self.assertEqual(graph, "▄▄▄")
+        self.assertEqual((low, high), (63, 63))
+        self.assertEqual(
+            common.temperature_graph([], now=1800), ("", None, None)
+        )
+        rows, low, high = common.temperature_graph_rows(
+            [(1799, 63)], now=1800, width=3
+        )
+        self.assertEqual(len(rows), common.TEMPERATURE_HEIGHT)
+        self.assertTrue(any(row.strip() for row in rows))
+        self.assertEqual((low, high), (63, 63))
+        self.assertEqual(
+            common.temperature_graph_rows([], now=1800), ([], None, None)
+        )
+
+    def test_sparse_samples_fill_the_graph(self):
+        graph, low, high = common.temperature_graph(
+            [(100, 60), (101, 62)], now=102, width=5
+        )
+        self.assertEqual(len(graph), 5)
+        self.assertNotIn(" ", graph)
+        self.assertEqual((low, high), (60, 62))
+
+    def test_graph_rows_are_taller_than_the_sparkline(self):
+        rows, low, high = common.temperature_graph_rows(
+            [(0, 60), (900, 70), (1800, 80)], now=1800, width=5, height=6
+        )
+        self.assertEqual(len(rows), 6)
+        self.assertTrue(all(len(row) <= 5 for row in rows))
+        self.assertIn("·", "".join(rows))
+        self.assertFalse(any("\u2800" < char <= "\u28ff" for char in "".join(rows)))
+        self.assertEqual((low, high), (60, 80))
+
+    def test_gpu_stores_only_new_measurements(self):
+        state = {"time": 0.0, "value": None, "temperatures": deque()}
+        results = [
+            mock.Mock(stdout="60, 50, 100.00, 1000\n"),
+            mock.Mock(stdout="62, 60, 110.00, 1100\n"),
+        ]
+        with mock.patch.dict(common._gpu, state, clear=True), \
+                mock.patch.object(common.time, "time", side_effect=[100, 101, 103]), \
+                mock.patch.object(common.subprocess, "run", side_effect=results) as run:
+            self.assertEqual(common.gpu()[0], 60)
+            self.assertEqual(common.gpu()[0], 60)
+            self.assertEqual(common.gpu()[0], 62)
+            self.assertEqual(
+                list(common._gpu["temperatures"]), [(100, 60), (103, 62)]
+            )
+        self.assertEqual(run.call_count, 2)
+
+    def test_system_header_shows_temperature_graph(self):
+        history = deque([(0, 60), (900, 70), (1800, 80)])
+        with mock.patch.dict(common._gpu, {"temperatures": history}), \
+                mock.patch.object(common, "ram", return_value=(50.0, 100.0)), \
+                mock.patch.object(common, "net", return_value=None), \
+                mock.patch.object(
+                    common, "gpu", return_value=[80, 50, 100, 1000]
+                ), \
+                mock.patch.object(
+                    common, "ollama_service_status", return_value=None
+                ), \
+                mock.patch.object(common.time, "time", return_value=1800):
+            lines = common.system_header("test")
+        self.assertIn("GPU", lines[3])
+        self.assertIn("30 min", lines[3])
+        self.assertIn("Min/Max", lines[3])
+        self.assertIn("60–80 °C", lines[3])
+        self.assertEqual(
+            len(lines[4:]), common.display.graph_height + 2
+        )
+        self.assertIn("┌", lines[4])
+        self.assertIn("└", lines[-1])
+        self.assertIn(common.TEMPERATURE_BACKGROUND, lines[4])
+        graph_text = "\n".join(lines[5:-1])
+        self.assertIn("·", graph_text)
+        self.assertFalse(
+            any("\u2800" < char <= "\u28ff" for char in graph_text)
+        )
+        self.assertIn(common.LIGHT_GRN, graph_text)
 
 
 class ServiceStatusTests(unittest.TestCase):
@@ -891,7 +999,7 @@ class UsageTrackerTests(unittest.TestCase):
             now=second, server_start=100,
         )
         expected = (
-            800000 * 0.08925 + 200000 * 0.010625 + 500000 * 0.255
+            800000 * 0.0892 + 200000 * 0.0106 + 500000 * 0.255
         ) / 1000000
         self.assertEqual(tracker.today(date)["n"], 2)
         self.assertEqual(tracker.today(date)["in"], 1000000)
@@ -1029,20 +1137,19 @@ class BackendSwitchTests(unittest.TestCase):
 
 
 class InteractiveSwitchTests(unittest.TestCase):
-    def test_key_bindings_require_two_key_combinations(self):
-        self.assertEqual(main.key_action("\x0f"), "ollama")  # Ctrl+O
-        self.assertEqual(main.key_action("\x16"), "vllm")  # Ctrl+V
-        for key in ("o", "O", "v", "V"):
+    def test_backend_shortcuts_are_not_mapped(self):
+        for key in ("\x0f", "\x16", "o", "O", "v", "V"):
             self.assertIsNone(main.key_action(key))
         for key in ("q", "Q"):
             self.assertEqual(main.key_action(key), "quit")
         self.assertIsNone(main.key_action(None))
 
-    def test_control_hint_names_switch_and_quit_keys(self):
+    def test_control_hint_names_menu_and_quit_keys(self):
         hint = common.control_hint()
         self.assertTrue(hint.startswith(common.HINT))
-        self.assertIn("Ctrl+O", hint)
-        self.assertIn("Ctrl+V", hint)
+        self.assertIn("←=Menu", hint)
+        self.assertNotIn("Ctrl+O", hint)
+        self.assertNotIn("Ctrl+V", hint)
         self.assertIn("Q=Quit", hint)
 
     def test_once_run_uses_plain_output(self):
@@ -1071,17 +1178,18 @@ class InteractiveSwitchTests(unittest.TestCase):
         backend.render.assert_called_once_with(plain=True)
         self.assertNotIn("\x1b", output.getvalue())
 
-    def test_run_returns_switch_request_after_cleanup(self):
+    def test_run_ignores_removed_backend_shortcuts(self):
         backend = mock.Mock()
         backend.name = "vllm"
         terminal = mock.MagicMock()
         output = io.StringIO()
         with mock.patch.object(main, "TerminalInput", return_value=terminal), \
-                mock.patch.object(main, "read_key", return_value="\x0f"), \
+                mock.patch.object(
+                    main, "read_key", side_effect=["\x0f", "\x16", "q"]
+                ), \
                 mock.patch.object(main.sys, "stdout", new=output):
             result = main.run(backend, interactive=True)
-        self.assertIsInstance(result, main.SwitchRequest)
-        self.assertEqual(result.target, "ollama")
+        self.assertEqual(result, 0)
         backend.close.assert_called_once_with()
         terminal.__enter__.assert_called_once_with()
         terminal.close.assert_called_once_with()
@@ -1100,6 +1208,7 @@ class InteractiveSwitchTests(unittest.TestCase):
                 mock.patch.object(
                     main, "run", side_effect=[main.SwitchRequest("ollama"), 0]
                 ) as run, \
+                mock.patch.object(main, "confirm_switch", return_value=True) as confirm, \
                 mock.patch.object(main, "switch_backend", return_value=0) as switch, \
                 mock.patch.object(main.sys, "stdout", new=io.StringIO()):
             result = main.run_monitor("vllm", "http://vllm")
@@ -1108,6 +1217,7 @@ class InteractiveSwitchTests(unittest.TestCase):
             make.call_args_list,
             [mock.call("vllm", "http://vllm"), mock.call("ollama", "http://vllm")],
         )
+        confirm.assert_called_once_with("ollama")
         switch.assert_called_once_with("ollama")
         self.assertEqual(run.call_args_list[1].kwargs["notice"], "Backend ollama active")
 
@@ -1116,6 +1226,7 @@ class InteractiveSwitchTests(unittest.TestCase):
                 mock.patch.object(
                     main, "run", side_effect=[main.SwitchRequest("ollama"), 0]
                 ) as run, \
+                mock.patch.object(main, "confirm_switch", return_value=True), \
                 mock.patch.object(
                     main, "switch_backend", side_effect=RuntimeError("Lock active")
                 ), \
@@ -1128,6 +1239,30 @@ class InteractiveSwitchTests(unittest.TestCase):
         )
         self.assertIn("Lock active", run.call_args_list[1].kwargs["notice"])
 
+    def test_declined_interactive_switch_keeps_current_view(self):
+        with mock.patch.object(main, "make_backend") as make, \
+                mock.patch.object(
+                    main, "run", side_effect=[main.SwitchRequest("ollama"), 0]
+                ) as run, \
+                mock.patch.object(main, "confirm_switch", return_value=False), \
+                mock.patch.object(main, "switch_backend") as switch, \
+                mock.patch.object(main.sys, "stdout", new=io.StringIO()):
+            result = main.run_monitor("vllm", "http://vllm")
+        self.assertEqual(result, 0)
+        self.assertEqual(
+            make.call_args_list,
+            [mock.call("vllm", "http://vllm"), mock.call("vllm", "http://vllm")],
+        )
+        switch.assert_not_called()
+        self.assertIn("cancelled", run.call_args_list[1].kwargs["notice"])
+
+    def test_switch_confirmation_accepts_only_yes(self):
+        for answer, expected in (("y", True), ("YES", True), ("n", False), ("", False)):
+            with mock.patch("builtins.input", return_value=answer):
+                self.assertEqual(main.confirm_switch("ollama"), expected)
+        with mock.patch("builtins.input", side_effect=EOFError):
+            self.assertFalse(main.confirm_switch("ollama"))
+
     def test_terminal_input_restores_saved_settings(self):
         terminal = main.TerminalInput()
         terminal.fd = 7
@@ -1135,6 +1270,191 @@ class InteractiveSwitchTests(unittest.TestCase):
         with mock.patch.object(main.termios, "tcsetattr") as setattr_:
             terminal.close()
         setattr_.assert_called_once_with(7, main.termios.TCSADRAIN, ["saved"])
+
+
+class MenuTests(unittest.TestCase):
+    def setUp(self):
+        self.saved_display = (
+            common.display.graph_width,
+            common.display.graph_height,
+            common.display.graph_visible,
+        )
+
+    def tearDown(self):
+        (
+            common.display.graph_width,
+            common.display.graph_height,
+            common.display.graph_visible,
+        ) = self.saved_display
+
+    def test_arrow_and_menu_keys_are_mapped(self):
+        for sequence, action in (
+            ("\x1b[A", "up"), ("\x1b[B", "down"),
+            ("\x1b[C", "right"), ("\x1b[D", "left"),
+            ("\x1bOA", "up"), ("\x1bOB", "down"),
+            ("\x1bOC", "right"), ("\x1bOD", "left"),
+            ("\r", "enter"), ("\n", "enter"), ("\x1b", "escape"),
+        ):
+            self.assertEqual(main.key_action(sequence), action)
+
+    def test_read_key_collects_a_complete_arrow_sequence(self):
+        stdin = mock.Mock()
+        stdin.isatty.return_value = True
+        stdin.fileno.return_value = 7
+        ready = [([7], [], [])]
+        with mock.patch.object(main.sys, "stdin", stdin), \
+                mock.patch.object(main.select, "select", side_effect=ready * 3), \
+                mock.patch.object(
+                    main.os, "read", side_effect=[b"\x1b", b"[", b"D"]
+                ):
+            self.assertEqual(main.read_key(), "\x1b[D")
+
+    def test_graph_settings_are_a_single_main_menu_item(self):
+        self.assertEqual(
+            [action for action, _ in main.MENU_ITEMS],
+            ["ollama", "vllm", "graph", "close"],
+        )
+        main_text = "\n".join(
+            main.menu_lines("vllm", main.GRAPH_SETTINGS_INDEX)
+        )
+        self.assertIn("Graph settings", main_text)
+        self.assertNotIn("Graph narrower", main_text)
+        self.assertEqual(
+            main.GRAPH_MENU_ITEMS,
+            (
+                ("graph_width_down", "small"),
+                ("graph_width_up", "wide"),
+                ("graph_height_down", "short"),
+                ("graph_height_up", "high"),
+                ("graph_toggle", "Hide/show graph"),
+                ("back", "Back"),
+            ),
+        )
+
+        graph_text = "\n".join(
+            main.menu_lines("vllm", 0, graph_menu=True)
+        )
+        for label in ("small", "wide", "short", "high", "Hide graph", "Back"):
+            self.assertIn(label, graph_text)
+
+    def test_menu_items_change_and_clamp_graph_settings(self):
+        common.display.graph_width = 40
+        common.display.graph_height = 10
+        common.display.graph_visible = True
+
+        main.activate_menu_item("graph_width_up", "vllm")
+        self.assertEqual(common.display.graph_width, 44)
+        main.activate_menu_item("graph_width_down", "vllm")
+        self.assertEqual(common.display.graph_width, 40)
+        main.activate_menu_item("graph_height_up", "vllm")
+        self.assertEqual(common.display.graph_height, 11)
+        main.activate_menu_item("graph_height_down", "vllm")
+        self.assertEqual(common.display.graph_height, 10)
+        main.activate_menu_item("graph_toggle", "vllm")
+        self.assertFalse(common.display.graph_visible)
+        main.activate_menu_item("graph_toggle", "vllm")
+        self.assertTrue(common.display.graph_visible)
+
+        common.display.graph_width = common.GRAPH_WIDTH_MIN
+        main.activate_menu_item("graph_width_down", "vllm")
+        self.assertEqual(common.display.graph_width, common.GRAPH_WIDTH_MIN)
+        common.display.graph_width = common.GRAPH_WIDTH_MAX
+        main.activate_menu_item("graph_width_up", "vllm")
+        self.assertEqual(common.display.graph_width, common.GRAPH_WIDTH_MAX)
+        common.display.graph_height = common.GRAPH_HEIGHT_MIN
+        main.activate_menu_item("graph_height_down", "vllm")
+        self.assertEqual(common.display.graph_height, common.GRAPH_HEIGHT_MIN)
+        common.display.graph_height = common.GRAPH_HEIGHT_MAX
+        main.activate_menu_item("graph_height_up", "vllm")
+        self.assertEqual(common.display.graph_height, common.GRAPH_HEIGHT_MAX)
+
+    def test_menu_backend_selection_returns_a_switch_request(self):
+        result = main.activate_menu_item("ollama", "vllm")
+        self.assertIsInstance(result, main.SwitchRequest)
+        self.assertEqual(result.target, "ollama")
+        self.assertEqual(main.activate_menu_item("vllm", "vllm"), "close")
+        self.assertEqual(main.activate_menu_item("close", "vllm"), "close")
+        self.assertEqual(main.activate_menu_item("graph", "vllm"), "graph_menu")
+        self.assertEqual(main.activate_menu_item("back", "vllm"), "main_menu")
+
+    def test_run_graph_submenu_hides_graph_and_returns_to_main_menu(self):
+        common.display.graph_visible = True
+        backend = mock.Mock()
+        backend.name = "vllm"
+        backend.failed = False
+        terminal = mock.MagicMock()
+        keys = (
+            ["\x1b[D", "\x1b[B", "\r"]
+            + ["\x1b[B"] * 4
+            + ["\r", "\x1b[D", "\x1b[D", "q"]
+        )
+        with mock.patch.object(main, "TerminalInput", return_value=terminal), \
+                mock.patch.object(main, "read_key", side_effect=keys), \
+                mock.patch.object(main, "stdout_isatty", return_value=False), \
+                mock.patch.object(main.common, "write_frame") as write_frame, \
+                mock.patch.object(main.sys, "stdout", new=io.StringIO()):
+            result = main.run(backend, interactive=True)
+        self.assertEqual(result, 0)
+        self.assertFalse(common.display.graph_visible)
+        self.assertGreaterEqual(backend.render.call_count, 2)
+        frames = [call.args[0] for call in write_frame.call_args_list]
+        self.assertTrue(any(
+            "Graph settings" in "\n".join(frame) for frame in frames
+        ))
+        last_frame = common.ANSI_ESCAPE.sub("", "\n".join(frames[-1]))
+        self.assertTrue(last_frame.startswith("Menu"))
+        backend.close.assert_called_once_with()
+        terminal.close.assert_called_once_with()
+
+    def test_header_uses_graph_settings_and_hides_the_graph(self):
+        common.display.graph_width = 12
+        common.display.graph_height = 3
+
+        def header_lines(visible):
+            common.display.graph_visible = visible
+            with mock.patch.dict(
+                    common._gpu, {"temperatures": deque()}, clear=True), \
+                    mock.patch.object(common, "ram", return_value=(50.0, 100.0)), \
+                    mock.patch.object(common, "net", return_value=None), \
+                    mock.patch.object(
+                        common, "gpu", return_value=[80, 50, 100, 1000]
+                    ), \
+                    mock.patch.object(
+                        common, "ollama_service_status", return_value=None
+                    ), \
+                    mock.patch.object(
+                        common, "temperature_graph_rows",
+                        return_value=(["x"], 60, 80),
+                    ) as rows:
+                lines = common.system_header("test")
+            return lines, rows
+
+        lines, rows = header_lines(True)
+        self.assertEqual(rows.call_args.kwargs["width"], 12)
+        self.assertEqual(rows.call_args.kwargs["height"], 3)
+        self.assertTrue(any("GPU history" in line for line in lines))
+
+        lines, rows = header_lines(False)
+        rows.assert_not_called()
+        self.assertFalse(any("GPU history" in line for line in lines))
+
+    def test_monitor_preserves_display_settings_across_switches(self):
+        common.display.graph_width = 52
+        common.display.graph_height = 7
+        common.display.graph_visible = False
+        with mock.patch.object(main, "make_backend"), \
+                mock.patch.object(
+                    main, "run",
+                    side_effect=[main.SwitchRequest("ollama"), 0],
+                ), \
+                mock.patch.object(main, "confirm_switch", return_value=True), \
+                mock.patch.object(main, "switch_backend", return_value=0), \
+                mock.patch.object(main.sys, "stdout", new=io.StringIO()):
+            result = main.run_monitor("vllm", "http://vllm")
+        self.assertEqual(result, 0)
+        self.assertEqual(common.display.graph_width, 52)
+        self.assertEqual(common.display.graph_height, 7)
+        self.assertFalse(common.display.graph_visible)
 
 
 class BackendDetectionTests(unittest.TestCase):
@@ -1146,7 +1466,8 @@ class BackendDetectionTests(unittest.TestCase):
         self.assertEqual(raised.exception.code, 0)
         text = output.getvalue()
         self.assertIn("llm-top switch {ollama,vllm}", text)
-        self.assertIn("Ctrl+O", text)
+        self.assertNotIn("Ctrl+O", text)
+        self.assertNotIn("Ctrl+V", text)
         self.assertIn("Q / Ctrl+C", text)
         self.assertIn("VLLM_API_KEY", text)
 

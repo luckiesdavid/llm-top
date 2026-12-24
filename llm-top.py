@@ -19,6 +19,7 @@ import time
 import tty
 import urllib.request
 
+import llm_top_common as common
 import llm_top_ollama as ollama
 import llm_top_vllm as vllm
 
@@ -28,8 +29,36 @@ OLLAMA_URL = "http://127.0.0.1:11434"
 SWITCH_DIR = os.environ.get(
     "LLM_TOP_SWITCH_DIR", os.path.expanduser("~/projects/vllm"))
 SWITCH_SCRIPTS = {"ollama": "run_ollama", "vllm": "run_vllm"}
-SWITCH_KEYS = {"\x0f": "ollama", "\x16": "vllm"}  # Ctrl+O, Ctrl+V
 QUIT_KEYS = {"q", "Q"}
+ESCAPE_SEQUENCE_TIMEOUT = 0.02
+SPECIAL_KEYS = {
+    "\x1b[A": "up",
+    "\x1b[B": "down",
+    "\x1b[C": "right",
+    "\x1b[D": "left",
+    "\x1bOA": "up",
+    "\x1bOB": "down",
+    "\x1bOC": "right",
+    "\x1bOD": "left",
+    "\r": "enter",
+    "\n": "enter",
+    "\x1b": "escape",
+}
+MENU_ITEMS = (
+    ("ollama", "Switch to Ollama"),
+    ("vllm", "Switch to vLLM"),
+    ("graph", "Graph settings"),
+    ("close", "Close menu"),
+)
+GRAPH_MENU_ITEMS = (
+    ("graph_width_down", "small"),
+    ("graph_width_up", "wide"),
+    ("graph_height_down", "short"),
+    ("graph_height_up", "high"),
+    ("graph_toggle", "Hide/show graph"),
+    ("back", "Back"),
+)
+GRAPH_SETTINGS_INDEX = 2
 
 
 class SwitchRequest:
@@ -53,10 +82,6 @@ class TerminalInput:
             self.fd = sys.stdin.fileno()
             self.original = termios.tcgetattr(self.fd)
             tty.setcbreak(self.fd)
-            # Do not treat Ctrl+O and Ctrl+V as terminal special functions.
-            attrs = termios.tcgetattr(self.fd)
-            attrs[0] &= ~(termios.IXON | getattr(termios, "IEXTEN", 0))
-            termios.tcsetattr(self.fd, termios.TCSADRAIN, attrs)
         except (OSError, ValueError, termios.error):
             self.close()
         return self
@@ -72,7 +97,7 @@ class TerminalInput:
 
 
 def read_key(timeout=0):
-    """Read one key without blocking; None means no input."""
+    """Read one key or a complete arrow-key escape sequence."""
     try:
         if not sys.stdin.isatty():
             if timeout:
@@ -82,7 +107,24 @@ def read_key(timeout=0):
         ready, _, _ = select.select([fd], [], [], timeout)
         if not ready:
             return None
-        return os.read(fd, 1).decode("ascii", "ignore") or None
+        key = os.read(fd, 1)
+        if key == b"\x1b":
+            # Arrow keys arrive as ESC [ A/B/C/D (or ESC O A/B/C/D).
+            # Wait briefly for the remaining bytes instead of treating ESC as
+            # an unrelated key and losing the rest of the sequence.
+            for _ in range(2):
+                ready, _, _ = select.select(
+                    [fd], [], [], ESCAPE_SEQUENCE_TIMEOUT
+                )
+                if not ready:
+                    break
+                following = os.read(fd, 1)
+                key += following
+                if len(key) == 2 and following not in (b"[", b"O"):
+                    break
+                if len(key) >= 3:
+                    break
+        return key.decode("ascii", "ignore") or None
     except (OSError, ValueError):
         if timeout:
             time.sleep(timeout)
@@ -90,10 +132,64 @@ def read_key(timeout=0):
 
 
 def key_action(key):
-    """Only Ctrl+O/Ctrl+V switch backends; Q quits the monitor."""
+    """Map keyboard input to menu actions or quit."""
     if key in QUIT_KEYS:
         return "quit"
-    return SWITCH_KEYS.get(key)
+    return SPECIAL_KEYS.get(key)
+
+
+def menu_lines(backend_name, selected, graph_menu=False):
+    """Build the main menu or its graph-settings submenu."""
+    settings = common.display
+    visibility = "visible" if settings.graph_visible else "hidden"
+    items = GRAPH_MENU_ITEMS if graph_menu else MENU_ITEMS
+    title = "Graph settings" if graph_menu else "Menu"
+    lines = [
+        f"{common.BOLD}{title}{common.RST}",
+        f"{common.DIM}Graph {settings.graph_width} × {settings.graph_height} · "
+        f"{visibility}{common.RST}",
+        "",
+    ]
+    for index, (action, label) in enumerate(items):
+        if action == "graph_toggle":
+            label = "Show graph" if not settings.graph_visible else "Hide graph"
+        if action == backend_name:
+            label += " (active)"
+        prefix = "> " if index == selected else "  "
+        color = common.CYN if index == selected else ""
+        lines.append(f"{color}{prefix}{label}{common.RST}")
+    close_action = "back" if graph_menu else "close"
+    lines.extend([
+        "",
+        f"{common.HINT}Up/Down select · Enter activate · "
+        f"Left/Esc {close_action}{common.RST}",
+    ])
+    return lines
+
+
+def activate_menu_item(item, backend_name):
+    """Apply an item and return a switch or menu navigation signal."""
+    if item in ("ollama", "vllm"):
+        if item != backend_name:
+            return SwitchRequest(item)
+        return "close"
+    if item == "graph":
+        return "graph_menu"
+    if item == "back":
+        return "main_menu"
+    if item == "graph_width_down":
+        common.display.change_width(-1)
+    elif item == "graph_width_up":
+        common.display.change_width(1)
+    elif item == "graph_height_down":
+        common.display.change_height(-1)
+    elif item == "graph_height_up":
+        common.display.change_height(1)
+    elif item == "graph_toggle":
+        common.display.toggle_graph()
+    elif item == "close":
+        return "close"
+    return None
 
 
 def stdout_isatty():
@@ -102,6 +198,17 @@ def stdout_isatty():
         return sys.stdout.isatty()
     except (OSError, ValueError):
         return False
+
+
+def confirm_switch(name):
+    """Ask before stopping the current backend; default to cancellation."""
+    try:
+        answer = input(
+            f"Switch to {name}? The other server will be stopped. [y/N] "
+        )
+    except (EOFError, KeyboardInterrupt, OSError):
+        return False
+    return answer.strip().lower() in ("y", "yes")
 
 
 def switch_backend(name):
@@ -199,6 +306,9 @@ def run(backend, once=False, interactive=None, notice=None):
     backend.notice = notice
     terminal = TerminalInput() if interactive else None
     plain = once or not interactive or not stdout_isatty()
+    menu_open = False
+    graph_menu = False
+    menu_selected = 0
     try:
         if terminal is not None:
             terminal.__enter__()
@@ -212,7 +322,15 @@ def run(backend, once=False, interactive=None, notice=None):
             sys.stdout.write("\033[?25l\033[2J")
         while True:
             backend.poll()
-            backend.render(plain=plain)
+            if menu_open:
+                common.write_frame(
+                    menu_lines(
+                        backend.name, menu_selected, graph_menu=graph_menu
+                    ),
+                    plain=plain,
+                )
+            else:
+                backend.render(plain=plain)
             if once:
                 return 1 if backend.failed else 0
             key = read_key(POLL_INTERVAL) if interactive else None
@@ -221,8 +339,44 @@ def run(backend, once=False, interactive=None, notice=None):
             action = key_action(key)
             if action == "quit":
                 return 0
-            if action and action != backend.name:
-                return SwitchRequest(action)
+            if action == "left":
+                if menu_open:
+                    if graph_menu:
+                        graph_menu = False
+                        menu_selected = GRAPH_SETTINGS_INDEX
+                    else:
+                        menu_open = False
+                else:
+                    menu_open = True
+                    menu_selected = 0 if backend.name == "ollama" else 1
+                continue
+            if not menu_open:
+                continue
+            items = GRAPH_MENU_ITEMS if graph_menu else MENU_ITEMS
+            if action == "escape":
+                if graph_menu:
+                    graph_menu = False
+                    menu_selected = GRAPH_SETTINGS_INDEX
+                else:
+                    menu_open = False
+            elif action == "up":
+                menu_selected = (menu_selected - 1) % len(items)
+            elif action == "down":
+                menu_selected = (menu_selected + 1) % len(items)
+            elif action == "enter":
+                item = items[menu_selected][0]
+                result = activate_menu_item(item, backend.name)
+                if isinstance(result, SwitchRequest):
+                    return result
+                if result == "close":
+                    menu_open = False
+                    graph_menu = False
+                elif result == "graph_menu":
+                    graph_menu = True
+                    menu_selected = 0
+                elif result == "main_menu":
+                    graph_menu = False
+                    menu_selected = GRAPH_SETTINGS_INDEX
     except KeyboardInterrupt:
         return 0
     except Exception as error:
@@ -258,6 +412,9 @@ def run_monitor(name, url, once=False):
             sys.stdout.write("\033[2J\033[H")
             sys.stdout.flush()
         try:
+            if not confirm_switch(result.target):
+                notice = f"Switch to {result.target} cancelled"
+                continue
             switch_backend(result.target)
         except RuntimeError as error:
             # Keep the current view and make the error visible.
@@ -283,8 +440,9 @@ def main(argv=None):
   llm-top --switch vllm
 
 Keys in the monitor:
-  Ctrl+O       switch to Ollama
-  Ctrl+V       switch to vLLM
+  Left arrow   open/close the menu
+  Up / Down    navigate the menu
+  Enter        select a menu item
   Q / Ctrl+C   quit
 
 Environment variables:

@@ -27,8 +27,7 @@ python3 ~/projects/llm-top/llm-top.py --backend ollama
 python3 ~/projects/llm-top/llm-top.py --backend vllm
 
 # Query vLLM at another address or once as plain text
-python3 ~/projects/llm-top/llm-top.py --backend vllm \
-  --url http://127.0.0.1:8000 --once
+python3 ~/projects/llm-top/llm-top.py --backend vllm --url http://127.0.0.1:8000 --once
 
 # Show all options, examples, and key combinations
 python3 ~/projects/llm-top/llm-top.py --help
@@ -44,9 +43,20 @@ time; an explicit selection is then required.
 ## Switching backends
 
 The running monitor view shows a dimmed hint at the bottom, separated by a blank
-line. **Ctrl+O** switches to **Ollama** and **Ctrl+V** switches to **vLLM**.
-Only these two key combinations switch backends; the normal O and V keys do not.
-**Q** and **Ctrl+C** quit the monitor, and **Q=Quit** appears in the hint.
+line. **Left arrow (←)** opens a menu for switching between **Ollama** and
+**vLLM**. Its single **Graph settings** item opens a submenu for graph width,
+height, and visibility. The size actions are labelled `small`, `wide`, `short`,
+and `high`; the default graph size is **56 × 6** (width × height).
+**Up/Down** navigate, **Enter** activates an item, and **←** or **Esc** closes
+the main menu or returns from the submenu. Backend switches are made through
+that menu. **Q** and **Ctrl+C** quit the monitor. Before an interactive switch, a
+confirmation prompt appears. **No** (the default), EOF, or **Ctrl+C** at that
+prompt cancels the switch and keeps the current view. The one-shot commands
+below do not prompt.
+
+Graph size and visibility settings last only for the current session. They
+survive backend switches within the same process, but are reset after a restart
+and are not saved in the XDG state directory.
 
 Switching uses the same existing scripts as the one-shot commands:
 
@@ -81,7 +91,7 @@ forwards arguments. Quit with **Q** or **Ctrl+C**.
 | File | Purpose |
 |---|---|
 | `llm-top.py` | CLI, backend detection, and shared polling loop |
-| `llm_top_common.py` | System header, model names, prices, and formatting |
+| `llm_top_common.py` | RAM/network/GPU header, model names, prices, and formatting |
 | `llm_top_ollama.py` | Ollama journal, runner, and slot analysis |
 | `llm_top_vllm.py` | vLLM Prometheus parsing, rates, and aggregated table |
 | `llm-top.sh` | Terminal launcher |
@@ -91,11 +101,15 @@ forwards arguments. Quit with **Q** or **Ctrl+C**.
 Ollama continues to show slots and individual requests from logs. vLLM continues
 to show only aggregated `/metrics` values; no request or slot IDs are invented.
 
-All API equivalents are shown in **EUR**. The existing reference prices were
-converted using `1 USD = 0.85 EUR`. For `nemochonk-nano` (Mistral 5 Nano),
-cached prices are also stored: input `0.08925 €`, cached input `0.010625 €`,
-and output `0.255 €` per million tokens. Cached prompt tokens are calculated
-using the separate cache price instead of the normal input price.
+All API costs are shown in **EUR**. USD list prices are converted using
+`1 USD = 0.85 EUR`; time-limited promotions are not included. Bienenelfe-1.1
+uses the rounded Opper list prices `0.41/0.77 USD`. For `nemochonk-nano`
+(Mistral 5 Nano), the official rounded EUR list prices are input `0.0892 €`,
+cached input `0.0106 €`, and output `0.255 €` per million tokens. Cached prompt
+tokens use the separate cache price instead of the normal input price. Ollama's
+current log parser does not expose cached-token counts, so its cache discount
+cannot be applied; vLLM handles cached input tokens separately. Existing
+persisted EUR history values are not recalculated.
 
 Both backend views show a shared EUR line at the top:
 `today … · week … · total …`. The week runs from Monday through Sunday; each
@@ -109,10 +123,10 @@ number sums the known values from both backends.
   before monitor or server startup, restarts, missing periods, and midnight
   boundaries are not extrapolated.
 
-**total** is therefore the known subtotal for the current PGX boot, not a
-complete sum across earlier boots. `≥` marks missing or unpriceable values;
-missing periods are not estimated. The hourly display remains a snapshot and
-requires two samples.
+**total** is therefore the known subtotal for the current PGX boot, not a complete
+sum across earlier boots. `≥` marks missing or unpriceable values; missing periods
+are not estimated. The hourly display remains a snapshot and requires two
+samples.
 
 ## Installation as a command
 
