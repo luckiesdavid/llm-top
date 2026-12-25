@@ -1393,7 +1393,7 @@ class MenuTests(unittest.TestCase):
         result = main.activate_menu_item("ollama", "vllm")
         self.assertIsInstance(result, main.SwitchRequest)
         self.assertEqual(result.target, "ollama")
-        self.assertEqual(main.activate_menu_item("vllm", "vllm"), "close")
+        self.assertEqual(main.activate_menu_item("vllm", "vllm"), "model_menu")
         self.assertEqual(main.activate_menu_item("close", "vllm"), "close")
         self.assertEqual(main.activate_menu_item("graph", "vllm"), "graph_menu")
         self.assertEqual(main.activate_menu_item("back", "vllm"), "main_menu")
@@ -1507,6 +1507,64 @@ class BackendDetectionTests(unittest.TestCase):
                 mock.patch.object(main, "ollama_reachable", return_value=True):
             with self.assertRaises(RuntimeError):
                 main.detect_backend("http://127.0.0.1:8000")
+
+
+class SwapMonitorTests(unittest.TestCase):
+    def test_idle_and_loading_clear_previous_model(self):
+        monitor = vllm.Monitor("http://127.0.0.1:8000")
+        monitor.samples = {"old": 1}
+        monitor.models = ["old"]
+        monitor.fetch = mock.Mock(return_value='{"running":[]}')
+        monitor.poll()
+        self.assertFalse(monitor.samples)
+        self.assertFalse(monitor.models)
+        self.assertIn("Switch to vLLM", monitor.swap_status)
+        monitor.fetch.return_value = ('{"running":[{"model":"new","state":"starting",'
+                                      '"proxy":"http://127.0.0.1:18000"}]}')
+        monitor.poll()
+        self.assertEqual(monitor.models, ["new"])
+        self.assertIn("starting", monitor.swap_status)
+
+    def test_ready_uses_local_backend_metrics(self):
+        monitor = vllm.Monitor("http://127.0.0.1:8000")
+        monitor.usage = mock.Mock()
+        monitor.refresh_metadata = mock.Mock()
+        monitor.fetch = mock.Mock(side_effect=[
+            '{"running":[{"model":"m","state":"ready","proxy":"http://127.0.0.1:18000"}]}',
+            metric("vllm:num_requests_running", 1)])
+        monitor.poll()
+        self.assertEqual(monitor.upstream, "http://127.0.0.1:18000")
+        self.assertTrue(monitor.samples)
+
+
+class ModelMenuTests(unittest.TestCase):
+    def choose(self, backend_name, keys):
+        backend = mock.Mock()
+        backend.name = backend_name
+        backend.monitor.models = ["qwen4-satellitedown"] if backend_name == "vllm" else []
+        with mock.patch.object(main, "TerminalInput"), \
+                mock.patch.object(main, "read_key", side_effect=keys), \
+                mock.patch.object(main.common, "write_frame"), \
+                mock.patch.object(main, "stdout_isatty", return_value=False):
+            return main.run(backend, interactive=True)
+
+    def test_from_ollama(self):
+        result = self.choose("ollama", ["\x1b[D", "\x1b[B", "\r", "\x1b[B", "\r"])
+        self.assertEqual((result.target, result.model), ("vllm", "qwen4-35b-a3b"))
+
+    def test_from_vllm_with_escape_and_reopen(self):
+        keys = ["\x1b[D", "\r", "\x1b", "\r", "\x1b[B", "\r"]
+        result = self.choose("vllm", keys)
+        self.assertEqual((result.target, result.model), ("vllm", "qwen3.8-nvfp4"))
+
+    def test_model_selection_passes_id_to_script(self):
+        with mock.patch.object(main, "SWITCH_DIR", "/switch"), \
+                mock.patch.object(main.os.path, "isfile", return_value=True), \
+                mock.patch.object(main.os, "access", return_value=True), \
+                mock.patch.object(main.subprocess, "run") as run:
+            run.return_value.returncode = 0
+            main.main(["switch", "vllm", "--model", "qwen3-coder-next"])
+        run.assert_called_once_with(["/switch/run_vllm", "qwen3-coder-next"], check=False)
 
 
 if __name__ == "__main__":

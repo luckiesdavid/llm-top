@@ -68,6 +68,19 @@ llm-top --switch ollama
 llm-top --switch vllm
 ```
 
+On PGX, press **←** and choose **Switch to vLLM**. Use ↑ or ↓ to select
+one model, press Enter, then confirm with **y**. Esc returns to the main
+menu. The submenu works even when vLLM is already active. The selected
+model starts immediately. The local API lists only that model and rejects
+requests for other model IDs. In OpenCode choose the matching entry.
+
+    llm-top switch vllm --model qwen3-coder-next
+
+Without an ID the launcher restores the last selection, initially Mistral.
+Once ready, the monitor reads the selected engine's metrics on port 18000.
+The menu item for Ollama stops the selector and returns to the boot default.
+Finish active requests before switching services.
+
 **Warning:** Switching stops the other server. The target is started through
 `~/projects/vllm/run_ollama` or `~/projects/vllm/run_vllm`; the scripts prevent
 concurrent switches and wait for API readiness. For Ollama, `sudo` may display a

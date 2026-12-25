@@ -46,7 +46,7 @@ SPECIAL_KEYS = {
 }
 MENU_ITEMS = (
     ("ollama", "Switch to Ollama"),
-    ("vllm", "Switch to vLLM"),
+    ("vllm", "Switch to vLLM  →"),
     ("graph", "Graph settings"),
     ("close", "Close menu"),
 )
@@ -59,12 +59,24 @@ GRAPH_MENU_ITEMS = (
     ("back", "Back"),
 )
 GRAPH_SETTINGS_INDEX = 2
+VLLM_MODELS = {
+    "nemochonk-nano": "Mistral 5 Nano",
+    "qwen4-35b-a3b": "Qwen4 35B A3B",
+    "qwen4-satellitedown": "Qwen4 Satellitedown",
+    "qwen3.8-nvfp4": "Qwen3.8 27B",
+    "qwen3-coder-next": "Qwen3-Coder-Next 80B",
+}
+MODEL_MENU_ITEMS = (*VLLM_MODELS.items(), ("back", "Back"))
+MENUS = {None: MENU_ITEMS, "graph_menu": GRAPH_MENU_ITEMS,
+         "model_menu": MODEL_MENU_ITEMS}
+PARENT_INDEX = {"graph_menu": GRAPH_SETTINGS_INDEX, "model_menu": 1}
 
 
 class SwitchRequest:
     """Internal signal requesting a switch to another backend."""
 
-    def __init__(self, target):
+    def __init__(self, target, model=None):
+        self.model = model
         self.target = target
 
 
@@ -138,27 +150,28 @@ def key_action(key):
     return SPECIAL_KEYS.get(key)
 
 
-def menu_lines(backend_name, selected, graph_menu=False):
-    """Build the main menu or its graph-settings submenu."""
+def menu_lines(backend_name, selected, graph_menu=False, model_menu=False, active=None):
+    """Build the main menu or a submenu."""
     settings = common.display
     visibility = "visible" if settings.graph_visible else "hidden"
-    items = GRAPH_MENU_ITEMS if graph_menu else MENU_ITEMS
-    title = "Graph settings" if graph_menu else "Menu"
-    lines = [
-        f"{common.BOLD}{title}{common.RST}",
-        f"{common.DIM}Graph {settings.graph_width} × {settings.graph_height} · "
-        f"{visibility}{common.RST}",
-        "",
-    ]
+    if model_menu:
+        items = MODEL_MENU_ITEMS
+        title = "Switch to vLLM"
+        hint = "Only the selected model will be available via the API."
+    else:
+        items = GRAPH_MENU_ITEMS if graph_menu else MENU_ITEMS
+        title = "Graph settings" if graph_menu else "Menu"
+        hint = f"Graph {settings.graph_width} × {settings.graph_height} · {visibility}"
+    lines = [f"{common.BOLD}{title}{common.RST}", f"{common.DIM}{hint}{common.RST}", ""]
     for index, (action, label) in enumerate(items):
         if action == "graph_toggle":
             label = "Show graph" if not settings.graph_visible else "Hide graph"
-        if action == backend_name:
+        if action == (active if model_menu else backend_name):
             label += " (active)"
         prefix = "> " if index == selected else "  "
         color = common.CYN if index == selected else ""
         lines.append(f"{color}{prefix}{label}{common.RST}")
-    close_action = "back" if graph_menu else "close"
+    close_action = "back" if graph_menu or model_menu else "close"
     lines.extend([
         "",
         f"{common.HINT}Up/Down select · Enter activate · "
@@ -169,7 +182,11 @@ def menu_lines(backend_name, selected, graph_menu=False):
 
 def activate_menu_item(item, backend_name):
     """Apply an item and return a switch or menu navigation signal."""
-    if item in ("ollama", "vllm"):
+    if item == "vllm":
+        return "model_menu"
+    if item in VLLM_MODELS:
+        return SwitchRequest("vllm", item)
+    if item == "ollama":
         if item != backend_name:
             return SwitchRequest(item)
         return "close"
@@ -211,17 +228,14 @@ def confirm_switch(name):
     return answer.strip().lower() in ("y", "yes")
 
 
-def switch_backend(name):
+def switch_backend(name, model=None):
     """Run the existing backend switch script and wait for its result."""
     script = os.path.join(SWITCH_DIR, SWITCH_SCRIPTS[name])
     if not os.path.isfile(script) or not os.access(script, os.X_OK):
         raise RuntimeError(f"Switch script is not executable: {script}")
-    print(
-        f"Switching to {name}: the other server will be stopped. "
-        "The script waits for readiness."
-    )
+    print(f"Selecting {VLLM_MODELS.get(model, name)} …", flush=True)
     try:
-        result = subprocess.run([script], check=False)
+        result = subprocess.run([script, model] if model else [script], check=False)
     except OSError as error:
         raise RuntimeError(f"Could not start switch script: {error}") from error
     if result.returncode:
@@ -307,7 +321,7 @@ def run(backend, once=False, interactive=None, notice=None):
     terminal = TerminalInput() if interactive else None
     plain = once or not interactive or not stdout_isatty()
     menu_open = False
-    graph_menu = False
+    submenu = None
     menu_selected = 0
     try:
         if terminal is not None:
@@ -322,10 +336,13 @@ def run(backend, once=False, interactive=None, notice=None):
             sys.stdout.write("\033[?25l\033[2J")
         while True:
             backend.poll()
+            models = getattr(getattr(backend, "monitor", None), "models", None)
+            active = models[0] if isinstance(models, list) and models else None
             if menu_open:
                 common.write_frame(
                     menu_lines(
-                        backend.name, menu_selected, graph_menu=graph_menu
+                        backend.name, menu_selected, graph_menu=submenu == "graph_menu",
+                        model_menu=submenu == "model_menu", active=active
                     ),
                     plain=plain,
                 )
@@ -339,24 +356,16 @@ def run(backend, once=False, interactive=None, notice=None):
             action = key_action(key)
             if action == "quit":
                 return 0
-            if action == "left":
-                if menu_open:
-                    if graph_menu:
-                        graph_menu = False
-                        menu_selected = GRAPH_SETTINGS_INDEX
-                    else:
-                        menu_open = False
-                else:
+            if not menu_open:
+                if action == "left":
                     menu_open = True
                     menu_selected = 0 if backend.name == "ollama" else 1
                 continue
-            if not menu_open:
-                continue
-            items = GRAPH_MENU_ITEMS if graph_menu else MENU_ITEMS
-            if action == "escape":
-                if graph_menu:
-                    graph_menu = False
-                    menu_selected = GRAPH_SETTINGS_INDEX
+            items = MENUS[submenu]
+            if action in ("left", "escape"):
+                if submenu:
+                    menu_selected = PARENT_INDEX[submenu]
+                    submenu = None
                 else:
                     menu_open = False
             elif action == "up":
@@ -370,13 +379,15 @@ def run(backend, once=False, interactive=None, notice=None):
                     return result
                 if result == "close":
                     menu_open = False
-                    graph_menu = False
-                elif result == "graph_menu":
-                    graph_menu = True
-                    menu_selected = 0
+                    submenu = None
+                elif result in PARENT_INDEX:
+                    submenu = result
+                    menu_selected = (list(VLLM_MODELS).index(active)
+                                     if submenu == "model_menu" and active in VLLM_MODELS
+                                     else 0)
                 elif result == "main_menu":
-                    graph_menu = False
-                    menu_selected = GRAPH_SETTINGS_INDEX
+                    menu_selected = PARENT_INDEX[submenu]
+                    submenu = None
     except KeyboardInterrupt:
         return 0
     except Exception as error:
@@ -412,13 +423,17 @@ def run_monitor(name, url, once=False):
             sys.stdout.write("\033[2J\033[H")
             sys.stdout.flush()
         try:
-            if not confirm_switch(result.target):
-                notice = f"Switch to {result.target} cancelled"
+            label = VLLM_MODELS.get(result.model, result.target)
+            if not confirm_switch(label):
+                notice = f"Switch to {label} cancelled"
                 continue
-            switch_backend(result.target)
+            if result.model:
+                switch_backend(result.target, result.model)
+            else:
+                switch_backend(result.target)
         except RuntimeError as error:
             # Keep the current view and make the error visible.
-            notice = f"Switch to {result.target} failed: {error}"
+            notice = f"Switch to {label} failed: {error}"
         else:
             name = result.target
             notice = f"Backend {name} active"
@@ -429,7 +444,7 @@ def main(argv=None):
         description="Terminal monitor for Ollama and vLLM",
         usage=(
             "llm-top [--backend {auto,ollama,vllm}] [--url URL] [--once]\n"
-            "       llm-top switch {ollama,vllm}\n"
+            "       llm-top switch {ollama,vllm} [--model ID]\n"
             "       llm-top --switch {ollama,vllm}"
         ),
         epilog="""Examples:
@@ -480,6 +495,7 @@ Environment variables:
         action="store_true",
         help="Query once, display plain text, and exit",
     )
+    parser.add_argument("--model", choices=VLLM_MODELS, help="Serve only this vLLM model")
     args = parser.parse_args(argv)
     target = args.switch_option
     if args.action == "switch":
@@ -488,11 +504,13 @@ Environment variables:
         target = args.target
     elif args.target is not None:
         parser.error("A target is only allowed with the switch command.")
+    if args.model and target != "vllm":
+        parser.error("--model requires switch vllm")
     if target is not None:
         if args.once:
             parser.error("--once cannot be used with a backend switch.")
         try:
-            return switch_backend(target)
+            return switch_backend(target, args.model)
         except RuntimeError as error:
             parser.exit(1, f"llm-top: {error}\n")
     try:

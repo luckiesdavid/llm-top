@@ -499,11 +499,13 @@ class Monitor:
         self.version = ""
         self.load = None
         self.error = None
+        self.swap_status = ""
+        self.upstream = None
         self.last_metadata = 0.0
 
     def fetch(self, path):
         headers = {"Authorization": "Bearer " + self.api_key} if self.api_key else {}
-        request = urllib.request.Request(self.url + path, headers=headers)
+        request = urllib.request.Request((self.upstream or self.url) + path, headers=headers)
         with urllib.request.urlopen(request, timeout=2) as response:
             return response.read().decode("utf-8", "replace")
 
@@ -532,6 +534,30 @@ class Monitor:
         self.last_metadata = time.monotonic()
 
     def poll(self):
+        self.upstream = None
+        self.swap_status = ""
+        if self.url in ("http://127.0.0.1:8000", "http://localhost:8000"):
+            try:
+                running = json.loads(self.fetch("/running"))["running"]
+            except (OSError, ValueError, KeyError, TypeError):
+                running = None
+            if running is not None:
+                active = next((m for m in running if m.get("proxy") ==
+                               "http://127.0.0.1:18000"), {})
+                name = active.get("model")
+                if not name or active.get("state") != "ready":
+                    self.models = [name] if name else []
+                    self.samples = {}
+                    self.error = self.load = None
+                    self.version = ""
+                    self.last_metadata = 0
+                    self.swap_status = ("llama-swap · " + active["state"] if name
+                                        else "llama-swap · ← Menü · Switch to vLLM")
+                    return
+                self.upstream = "http://127.0.0.1:18000"
+                if self.models != [name]:
+                    self.models = [name]
+                    self.last_metadata = 0
         samples = parse_metrics(self.fetch("/metrics"))
         if not samples:
             raise ValueError("no readable Prometheus samples")
@@ -579,7 +605,7 @@ def render(monitor, notice=None, plain=False):
         part for part in (version, load, "aggregated /metrics values") if part
     )
     lines.append(f"{DIM}{monitor.url}{RST}")
-    lines.append(f"{DIM}{details}{RST}")
+    lines.append(f"{DIM}{getattr(monitor, 'swap_status', '') or details}{RST}")
     if monitor.error:
         lines.append(f"{RED}API: {monitor.error}{RST}")
     if notice:
@@ -598,7 +624,7 @@ def render(monitor, notice=None, plain=False):
     lines.append("")
 
     header = (
-        f"{'Model':<13}{'Eng':<4}{'Run':>3} {'Wait':>4}  "
+        f"{'Model':<13} {'Eng':<4}{'Run':>3} {'Wait':>4} "
         f"{'Out t/s':>7} {'Avg t/s':>7} {'Prefill':>8} {'KV':>5} {'Spec':>5}"
     )
     lines.append(f"{BOLD}{header}{RST}")
@@ -624,8 +650,8 @@ def render(monitor, notice=None, plain=False):
         rows.append(row)
         color = GRN if number(running) > 0 else YEL if number(waiting) > 0 else ""
         text = (
-            f"{short(model):<13}{engine:<4}{_count_cell(running):>3} "
-            f"{_count_cell(waiting):>4}  {_rate_cell(live_output, True):>7} "
+            f"{short(model):<13} {engine:<4}{_count_cell(running):>3} "
+            f"{_count_cell(waiting):>4} {_rate_cell(live_output, True):>7} "
             f"{_rate_cell(stats['output_rate']):>7} {_rate_cell(live_prefill, True):>8} "
             f"{_percent_cell(kv):>5} {_percent_cell(stats['spec']):>5}"
         )
@@ -688,7 +714,7 @@ def render(monitor, notice=None, plain=False):
 
     lines.append(f"{BOLD}Completed requests (aggregated since vLLM started){RST}")
     completed_header = (
-        f"{'Model':<13}{'Eng':<4}{'Req.':>5} {'Prompt':>8}"
+        f"{'Model':<13} {'Eng':<3}{'Req.':>5} {'Prompt':>8}"
         f"{'Out avg':>8}{'PP/s':>8}{'Out t/s':>8}{'Spec':>8}"
     )
     lines.append(f"{BOLD}{completed_header}{RST}")
@@ -696,7 +722,7 @@ def render(monitor, notice=None, plain=False):
     for row in rows:
         stats = row["stats"]
         text = (
-            f"{short(row['model']):<13}{row['engine']:<4}{_count_cell(stats['count']):>6}"
+            f"{short(row['model']):<13} {row['engine']:<3}{_count_cell(stats['count']):>6}"
             f"{_token_cell(stats['prompt_avg']):>8}{_token_cell(stats['generation_avg']):>8}"
             f"{_rate_cell(stats['prefill_rate']):>8}{_rate_cell(stats['output_rate']):>8}"
             f"{_percent_cell(stats['spec']):>8}"

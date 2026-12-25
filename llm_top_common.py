@@ -873,7 +873,7 @@ def ollama_service_status():
                     text=True,
                     timeout=3,
                 ).stdout.splitlines()
-                if {"vllm", "nemochonk"}.intersection(containers):
+                if {"vllm", "nemochonk", "pgx-qwen"}.intersection(containers):
                     status = "Ollama paused · vLLM container active"
         except (OSError, subprocess.SubprocessError):
             pass
