@@ -40,7 +40,22 @@ PRICES = {
 }
 # Mistral 5 Nano / NemoChonk Nano, official rounded EUR list prices.
 PRICES["nemochonk-nano"] = (0.0892, 0.255)
-CACHED_PRICES = {"nemochonk-nano": 0.0106}
+CACHED_PRICES = {
+    "nemochonk-nano": 0.0106,
+    "qwen4:35b-a3b": 0.003 * USD_TO_EUR,
+    "qwen3.8:27b": 0.10 * USD_TO_EUR,
+    "qwen3-coder-next": 0.07 * USD_TO_EUR,
+    "inkling-2-mini": 0.015 * USD_TO_EUR,
+    "gpt-oss:120b": 0.015 * USD_TO_EUR,
+}
+
+# Map served names to the same input, output and cache rates as the base model.
+_PRICE_ALIASES = {
+    "qwen4-35b-a3b": "qwen4:35b-a3b",
+    "qwen4-satellitedown": "qwen4:35b-a3b",
+    "qwen3.8-nvfp4": "qwen3.8:27b",
+    "qwen2.5-coder-0.5b": "qwen2.5-coder:0.5b",
+}
 
 DIM, BOLD, GRN, YEL, CYN, RED, RST = (
     "\033[2m", "\033[1m", "\033[32m", "\033[33m", "\033[36m",
@@ -98,7 +113,8 @@ def base_name(name):
 def _price_names(name):
     """Return possible keys without registry or namespace prefixes."""
     normalized = base_name(name).lower()
-    return normalized, normalized.rsplit("/", 1)[-1]
+    model = normalized.rsplit("/", 1)[-1]
+    return normalized, _PRICE_ALIASES.get(model.partition(":")[0], model)
 
 
 def short(name):

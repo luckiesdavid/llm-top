@@ -111,6 +111,18 @@ current log parser does not expose cached-token counts, so its cache discount
 cannot be applied; vLLM handles cached input tokens separately. Existing
 persisted EUR history values are not recalculated.
 
+Reference rates checked on 2026-12-25, in USD per million tokens.
+Qwen4 Satellitedown uses the standard Qwen4 35B A3B rates.
+For Alibaba Cloud, local prefix cache hits use the implicit cache rate.
+
+| Model | Input | Cached input | Output | Source |
+|---|---:|---:|---:|---|
+| Qwen4 35B A3B and Satellitedown | 0.06 | 0.003 | 0.36 | [Alibaba Cloud](https://www.alibabacloud.com/help/en/model-studio/qwen4-35b-a3b) |
+| Qwen3.8 27B | 0.50 | 0.10 | 3.00 | [Alibaba Cloud](https://www.alibabacloud.com/help/en/model-studio/qwen3-8-27b) |
+| Qwen3 Coder Next | 0.12 | 0.07 | 0.80 | [OpenRouter](https://openrouter.ai/qwen/qwen3-coder-next?view=api) |
+| Inkling 2 Mini | 0.15 | 0.015 | 0.50 | [Thinking Machines](https://thinkingmachines.ai/tinker/pricing/) |
+| GPT-OSS 120B | 0.15 | 0.015 | 0.60 | [Fireworks via LiteLLM](https://models.litellm.ai/models/gpt-oss-120b) |
+
 Both backend views show a shared EUR line at the top:
 `today … · week … · total …`. The week runs from Monday through Sunday; each
 number sums the known values from both backends.

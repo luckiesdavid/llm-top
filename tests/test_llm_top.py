@@ -47,6 +47,27 @@ class CommonTests(unittest.TestCase):
         self.assertEqual(common.eur(0.5), "0.5000€")
         self.assertEqual(common.eur(1.25), "1.25€")
 
+    def test_vllm_prices_include_cached_tokens(self):
+        for name, base, cached_usd in (
+            ("qwen4-35b-a3b", "qwen4:35b-a3b", 0.003),
+            ("qwen4-satellitedown", "qwen4:35b-a3b", 0.003),
+            ("gb10/Qwen4-Satellitedown:latest", "qwen4:35b-a3b", 0.003),
+            ("gb10/qwen3.8-nvfp4", "qwen3.8:27b", 0.10),
+            ("qwen3-coder-next", "qwen3-coder-next", 0.07),
+        ):
+            with self.subTest(name=name):
+                prices = common.price_of(name)
+                cached = common.cached_price_of(name)
+                self.assertEqual(prices, common.price_of(base))
+                self.assertEqual(cached, common.cached_price_of(base))
+                self.assertAlmostEqual(cached, cached_usd * common.USD_TO_EUR)
+                self.assertAlmostEqual(
+                    common.token_cost(2_000_000, 1_000_000, prices, cached, 1_000_000),
+                    sum(prices) + cached,
+                )
+        self.assertIsNone(common.price_of("qwen4-other"))
+        self.assertIsNone(common.cached_price_of("qwen4-other"))
+
     def test_graph_defaults_to_56_by_6(self):
         settings = common.DisplaySettings()
         self.assertEqual(
