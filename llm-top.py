@@ -29,7 +29,6 @@ OLLAMA_URL = "http://127.0.0.1:11434"
 SWITCH_DIR = os.environ.get(
     "LLM_TOP_SWITCH_DIR", os.path.expanduser("~/projects/vllm"))
 SWITCH_SCRIPTS = {"ollama": "run_ollama", "vllm": "run_vllm"}
-QUIT_KEYS = {"q", "Q"}
 ESCAPE_SEQUENCE_TIMEOUT = 0.02
 SPECIAL_KEYS = {
     "\x1b[A": "up",
@@ -48,7 +47,7 @@ MENU_ITEMS = (
     ("ollama", "Switch to Ollama"),
     ("vllm", "Switch to vLLM  →"),
     ("graph", "Graph settings"),
-    ("close", "Close menu"),
+    ("quit", "Quit"),
 )
 GRAPH_MENU_ITEMS = (
     ("graph_width_down", "small"),
@@ -144,9 +143,7 @@ def read_key(timeout=0):
 
 
 def key_action(key):
-    """Map keyboard input to menu actions or quit."""
-    if key in QUIT_KEYS:
-        return "quit"
+    """Map keyboard input to menu actions."""
     return SPECIAL_KEYS.get(key)
 
 
@@ -181,7 +178,7 @@ def menu_lines(backend_name, selected, graph_menu=False, model_menu=False, activ
 
 
 def activate_menu_item(item, backend_name):
-    """Apply an item and return a switch or menu navigation signal."""
+    """Apply an item and return a switch, quit, or menu navigation signal."""
     if item == "vllm":
         return "model_menu"
     if item in VLLM_MODELS:
@@ -204,8 +201,8 @@ def activate_menu_item(item, backend_name):
         common.display.change_height(1)
     elif item == "graph_toggle":
         common.display.toggle_graph()
-    elif item == "close":
-        return "close"
+    elif item == "quit":
+        return "quit"
     return None
 
 
@@ -339,13 +336,14 @@ def run(backend, once=False, interactive=None, notice=None):
             models = getattr(getattr(backend, "monitor", None), "models", None)
             active = models[0] if isinstance(models, list) and models else None
             if menu_open:
-                common.write_frame(
-                    menu_lines(
-                        backend.name, menu_selected, graph_menu=submenu == "graph_menu",
-                        model_menu=submenu == "model_menu", active=active
-                    ),
-                    plain=plain,
+                lines = menu_lines(
+                    backend.name, menu_selected, graph_menu=submenu == "graph_menu",
+                    model_menu=submenu == "model_menu", active=active,
                 )
+                endpoint = (vllm.api_line(backend.monitor) if backend.name == "vllm"
+                            else common.api_line("Ollama", 11434))
+                lines.insert(1, endpoint)
+                common.write_frame(lines, plain=plain)
             else:
                 backend.render(plain=plain)
             if once:
@@ -354,8 +352,6 @@ def run(backend, once=False, interactive=None, notice=None):
             if not interactive:
                 time.sleep(POLL_INTERVAL)
             action = key_action(key)
-            if action == "quit":
-                return 0
             if not menu_open:
                 if action == "left":
                     menu_open = True
@@ -377,6 +373,8 @@ def run(backend, once=False, interactive=None, notice=None):
                 result = activate_menu_item(item, backend.name)
                 if isinstance(result, SwitchRequest):
                     return result
+                if result == "quit":
+                    return 0
                 if result == "close":
                     menu_open = False
                     submenu = None
@@ -458,7 +456,7 @@ Keys in the monitor:
   Left arrow   open/close the menu
   Up / Down    navigate the menu
   Enter        select a menu item
-  Q / Ctrl+C   quit
+  Ctrl+C       quit
 
 Environment variables:
   LLM_TOP_BACKEND  auto, ollama, or vllm

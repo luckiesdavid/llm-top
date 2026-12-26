@@ -9,6 +9,7 @@ import fcntl
 import json
 import os
 import re
+import socket
 import subprocess
 import sys
 import tempfile
@@ -67,8 +68,8 @@ HINT = "\033[90m"
 
 
 def control_hint():
-    """Show the menu navigation and quit key combinations."""
-    return f"{HINT}←=Menu  Q=Quit{RST}"
+    """Show only the menu navigation hint."""
+    return f"{HINT}←=Menu{RST}"
 
 
 ANSI_ESCAPE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
@@ -399,6 +400,41 @@ _net = {
 }
 
 
+def _lan_ipv4():
+    # A UDP connect selects the route's source address without sending data.
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.connect(("192.0.2.1", 9))
+            return sock.getsockname()[0]
+    except OSError:
+        return None
+
+
+def _listening(host, port):
+    try:
+        with socket.create_connection((host, port), timeout=0.15):
+            return True
+    except OSError:
+        return False
+
+
+def api_line(backend, port, status=None):
+    """Check the local bind separately from external firewall access."""
+    if status:
+        return f"{YEL}{backend} · {status}{RST}"
+    lan = host = _lan_ipv4()
+    if host and _listening(host, port):
+        scope = "LAN"
+    elif _listening("127.0.0.1", port):
+        host, scope = "127.0.0.1", "local"
+    else:
+        return f"{YEL}{backend} · API offline{RST}"
+    line = f"{LIGHT_GRN}{backend} active{RST} · OpenAI {scope} http://{host}:{port}/v1"
+    if scope == "local" and lan:
+        line += f" · LAN IP {lan}"
+    return line
+
+
 def _default_iface():
     try:
         output = subprocess.run(
@@ -715,11 +751,12 @@ def _cost_amount(usage, available, partial):
 
 
 def cost_summary(ollama_history=None, vllm_history=None, now=None):
-    """Return a shared EUR line for today, the ISO week, and boot subtotal.
+    """Return a shared EUR line for today, the ISO week, and durable total.
 
     Today and week sum only values assignable to individual days from **both**
-    backends. ``total`` uses the subtotal for the current PGX boot. Midnight and
-    measurement gaps are not split or extrapolated; ``≥`` shows a known lower bound.
+    backends. ``total`` retains persisted EUR history across PGX boots. Midnight
+    and measurement gaps are not split or extrapolated; ``≥`` shows a known lower
+    bound.
     """
     now = time.time() if now is None else now
     today = dt.datetime.fromtimestamp(now).date()
@@ -773,13 +810,13 @@ def cost_summary(ollama_history=None, vllm_history=None, now=None):
     for label, dates, total in (
         ("today", {today}, False),
         ("week", week_dates, False),
-        # Existing history is intentionally limited to the current boot.
+        # Persisted EUR history is durable; only new deltas are added.
         ("total", None, True),
     ):
         usage, partial = values(dates, total)
         if total:
             # Even without a visible measurement gap, this is only the known
-            # boot subtotal, never a claim of completeness for earlier boots.
+            # subtotal, never a claim of completeness for unobserved periods.
             partial = True
         parts.append(f"{label} {_cost_amount(usage, available, partial)}")
     return [" · ".join(parts)]

@@ -248,6 +248,15 @@ class UsageTracker:
         self.previous = self.state.get("last_snapshot")
         self._last_save = 0.0
         self.save_error = None
+        boot = common.boot_time()
+        if boot is not None and self.state.get("boot") != boot:
+            # A PGX reboot invalidates every counter delta. Keep all persisted
+            # EUR/token buckets, but never subtract across that boundary.
+            self.state["boot"] = boot
+            self.state["last_snapshot"] = None
+            self.previous = None
+            self.state["coverage"]["incomplete"] += 1
+            self._mark_day_gap(time.strftime("%Y-%m-%d"))
 
     def _save(self, now, force=False):
         if not force and now - self._last_save < 2.0:
@@ -595,16 +604,22 @@ def _rate_cell(value, pending=False):
     return f"{value:.1f}" if value < 1000 else f"{value:.0f}"
 
 
+def api_line(monitor):
+    status = "API error" if monitor.error else getattr(monitor, "swap_status", "")
+    if monitor.url in ("http://127.0.0.1:8000", "http://localhost:8000"):
+        return common.api_line("vLLM", 8000, status)
+    return f"vLLM · {status or 'active'} · OpenAI {monitor.url.rstrip('/')}/v1"
+
+
 def render(monitor, notice=None, plain=False):
     models = monitor.models or sorted({group[0] for group in monitor.groups()})
     title = ", ".join(models) if models else "vLLM"
     lines = system_header(title)
-    version = f"vLLM {monitor.version}" if monitor.version else ""
+    lines.insert(1, api_line(monitor))
     load = f"Load {monitor.load}" if monitor.load is not None else ""
     details = " · ".join(
-        part for part in (version, load, "aggregated /metrics values") if part
+        part for part in (load, "aggregated /metrics values") if part
     )
-    lines.append(f"{DIM}{monitor.url}{RST}")
     lines.append(f"{DIM}{getattr(monitor, 'swap_status', '') or details}{RST}")
     if monitor.error:
         lines.append(f"{RED}API: {monitor.error}{RST}")
@@ -659,22 +674,6 @@ def render(monitor, notice=None, plain=False):
     if not rows:
         lines.append("no vLLM metrics available")
     lines.append("─" * W)
-    total_running = sum(number(row["running"]) for row in rows)
-    total_waiting = sum(number(row["waiting"]) for row in rows)
-    total_output = sum(number(row["live_output"]) for row in rows)
-    total_prefill = sum(number(row["live_prefill"]) for row in rows)
-    output_text = (
-        _rate_cell(total_output)
-        if any(row["live_output"] is not None for row in rows) else "…"
-    )
-    prefill_text = (
-        _rate_cell(total_prefill)
-        if any(row["live_prefill"] is not None for row in rows) else "…"
-    )
-    lines.append(
-        f"{BOLD}Σ {total_running:.0f} running · {total_waiting:.0f} waiting · "
-        f"Out {output_text} t/s · Prefill {prefill_text} t/s{RST}"
-    )
     lines.append("no request/slot IDs in /metrics")
 
     # The hourly rate remains a snapshot from two metric samples.

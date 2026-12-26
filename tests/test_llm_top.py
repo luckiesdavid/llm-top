@@ -30,6 +30,27 @@ def metric(name, value, model="m", engine="0", extra=""):
 
 
 class CommonTests(unittest.TestCase):
+    @mock.patch.object(common, "_lan_ipv4", return_value="192.168.1.7")
+    @mock.patch.object(common, "_listening")
+    def test_openai_addresses(self, listening, lan):
+        listening.return_value = True
+        line = common.api_line("Ollama", 11434)
+        self.assertIn("Ollama active", line)
+        self.assertIn("LAN http://192.168.1.7:11434/v1", line)
+        listening.side_effect = [False, True, False, False]
+        line = common.api_line("vLLM", 8000)
+        self.assertIn("local http://127.0.0.1:8000/v1", line)
+        self.assertIn("LAN IP 192.168.1.7", line)
+        self.assertIn("offline", common.api_line("Ollama", 11434))
+
+    def test_swap_waiting_and_remote_url(self):
+        monitor = mock.Mock(url="http://127.0.0.1:8000", error=None,
+                            swap_status="llama-swap · loading")
+        self.assertNotIn("active", vllm.api_line(monitor))
+        monitor.swap_status = ""
+        monitor.url = "http://remote:9000"
+        self.assertIn("http://remote:9000/v1", vllm.api_line(monitor))
+
     def test_model_names_and_prices_are_shared(self):
         self.assertEqual(common.short("hf.co/Org/Name-GGUF:Q4_K_M"), "Name")
         self.assertEqual(common.price_of("mistral-small-4-oc"), (0.1275, 0.51))
@@ -592,6 +613,82 @@ class OllamaStatisticsTests(unittest.TestCase):
         self.assertEqual(ollama.history["total"]["incomplete"], 0)
         self.assertEqual(ollama.pending, {})
 
+    def test_live_queue_keeps_boundary_and_counts_new_requests_once(self):
+        ts = time.time() - 100
+        backend = ollama.OllamaBackend()
+        backend.ready.set()
+        backend.last_history_save = time.time()
+        backend.last_model = time.time()
+        old = self.request_lines(ts, prompt=1000, output=100)
+        new = self.request_lines(ts + 10, prompt=2000, output=200, task=2)
+        with mock.patch.object(
+            ollama, "model_of", return_value="mistral-small-4-oc"
+        ), mock.patch.object(ollama, "poll_slots"), \
+                mock.patch.object(ollama, "_last_poll", time.time()), \
+                mock.patch.object(common, "save_state"):
+            # The start was context before the saved boundary. A later stop
+            # must not turn that old request into a newly counted one.
+            backend.lines.put((old[0], False))
+            backend.lines.put((old[3], True))
+            backend.poll()
+            self.assertEqual(ollama.history["total"]["n"], 0)
+            self.assertEqual(len(ollama.done), 0)
+            self.assertEqual(ollama.pending, {})
+
+            for line in new:
+                backend.lines.put((line, True))
+            backend.poll()
+            self.assertEqual(ollama.history["total"]["n"], 1)
+            self.assertEqual(ollama.history["total"]["in"], 2000)
+            self.assertEqual(ollama.history["total"]["out"], 200)
+            self.assertEqual(len(ollama.done), 1)
+
+            # Cursor overlap and repeated follow lines are idempotent.
+            for line in new:
+                backend.lines.put((line, True))
+            backend.poll()
+            self.assertEqual(ollama.history["total"]["n"], 1)
+            self.assertEqual(len(ollama.done), 1)
+
+    def test_live_queue_accounts_an_observed_pending_request_once(self):
+        ts = time.time() - 100
+        backend = ollama.OllamaBackend()
+        backend.ready.set()
+        backend.last_history_save = time.time()
+        backend.last_model = time.time()
+        key = (0, 1)
+        old_start = self.journal_line(
+            ts, "new prompt, n_ctx_slot = 128, task.n_tokens = 1000"
+        )
+        new_start = self.journal_line(
+            ts + 10, "new prompt, n_ctx_slot = 128, task.n_tokens = 2000"
+        )
+        new_eval = self.journal_line(
+            ts + 11,
+            "prompt eval time = 10.0 ms / 2000 tokens, "
+            "100.0 tokens per second",
+        )
+        with mock.patch.object(
+            ollama, "model_of", return_value="mistral-small-4-oc"
+        ), mock.patch.object(ollama, "poll_slots"), \
+                mock.patch.object(ollama, "_last_poll", time.time()), \
+                mock.patch.object(common, "save_state"):
+            backend.lines.put((old_start, False))
+            # Reusing the slot/task starts a new lifecycle. The old pending
+            # request is context only; the new one has an observed start.
+            backend.lines.put((new_start, True))
+            backend.lines.put((new_eval, True))
+            backend.poll()
+            self.assertEqual(ollama.history["total"]["n"], 0)
+            self.assertTrue(ollama.pending[key]["start_after_position"])
+
+            ollama._finish_pending(key, ts + 12, account=True, incremental=True)
+            ollama._finish_pending(key, ts + 12, account=True, incremental=True)
+            self.assertEqual(ollama.history["total"]["n"], 1)
+            self.assertEqual(ollama.history["total"]["in"], 2000)
+            self.assertEqual(ollama.history["total"]["incomplete"], 1)
+            self.assertEqual(ollama.pending, {})
+
     def test_late_non_stop_and_stop_lines_do_not_reopen_request(self):
         ts = time.time() - 100
         lines = self.request_lines(ts)
@@ -837,6 +934,124 @@ class OllamaStatisticsTests(unittest.TestCase):
         self.assertNotIn("O 0.0100€ +", text)
         self.assertNotIn("0.9900€", text)
         self.assertNotIn("2k In", text)
+
+
+class DurableHistoryTests(unittest.TestCase):
+    @staticmethod
+    def fake_process(lines):
+        process = mock.Mock()
+        process.stdout = io.StringIO("\n".join(lines) + "\n")
+        process.wait.return_value = 0
+        return process
+
+    def test_boot_change_preserves_ollama_buckets_and_clears_position(self):
+        saved = ollama._new_history()
+        saved.update(
+            boot=10,
+            journal_last=20,
+            journal_cursor="old-cursor",
+            total={"eur": 0.123, "n": 4},
+            models={"m": {"eur": 0.123, "n": 4}},
+            days={"2026-12-20": {"eur": 0.123, "n": 4}},
+        )
+        result = ollama._normalize_history(saved, boot=30)
+        self.assertEqual(result["total"]["eur"], 0.123)
+        self.assertEqual(result["models"]["m"]["eur"], 0.123)
+        self.assertEqual(result["models"]["m"]["n"], 4)
+        self.assertEqual(result["days"]["2026-12-20"]["eur"], 0.123)
+        self.assertEqual(result["days"]["2026-12-20"]["n"], 4)
+        self.assertEqual(result["boot"], 30)
+        self.assertIsNone(result["journal_last"])
+        self.assertIsNone(result["journal_cursor"])
+        self.assertGreater(sum(result["day_gaps"].values()), 0)
+
+    def test_collect_history_accounts_only_after_saved_timestamp(self):
+        ts = time.time() - 100
+        boot = ts - 1000
+        old_lines = OllamaStatisticsTests.request_lines(
+            ts, prompt=1000, output=100
+        )
+        new_lines = OllamaStatisticsTests.request_lines(
+            ts + 10, prompt=2000, output=200, task=2
+        )
+        lines = old_lines + new_lines + ["-- cursor: new-cursor"]
+        saved = ollama._new_history()
+        saved.update(
+            boot=boot,
+            journal_first=ts,
+            journal_last=ts + 3,
+            journal_cursor="old-cursor",
+            total={"eur": 0.01, "n": 1},
+            models={"old": {"eur": 0.01, "n": 1}},
+            days={"2026-12-20": {"eur": 0.01, "n": 1}},
+        )
+        states = [copy.deepcopy(saved)]
+
+        def load_state(name):
+            self.assertEqual(name, "ollama-history")
+            return copy.deepcopy(states[0])
+
+        with mock.patch.object(common, "boot_time", return_value=boot), \
+                mock.patch.object(common, "load_current_state", side_effect=load_state), \
+                mock.patch.object(ollama, "blob_names", return_value={}), \
+                mock.patch.object(ollama, "model_of", return_value="mistral-small-4-oc"), \
+                mock.patch.object(
+                    ollama.subprocess, "Popen",
+                    side_effect=[self.fake_process(lines), self.fake_process(lines)],
+                ):
+            first = ollama.collect_history()
+            states[0] = copy.deepcopy(first)
+            second = ollama.collect_history()
+
+        self.assertEqual(first["errors"], 0)
+        self.assertEqual(first["total"]["n"], 2)
+        self.assertAlmostEqual(first["total"]["eur"], 0.010357)
+        self.assertEqual(first["models"]["old"]["eur"], 0.01)
+        self.assertEqual(first["journal_cursor"], "new-cursor")
+        # A second identical journal read is context only and cannot double
+        # count either the old request or the newly added request.
+        self.assertEqual(second["total"], first["total"])
+        self.assertEqual(second["models"], first["models"])
+        self.assertEqual(second["days"], first["days"])
+
+    def test_missing_journal_position_does_not_invent_history(self):
+        ts = time.time() - 100
+        saved = ollama._new_history()
+        saved.update(
+            boot=ts - 1000,
+            total={"eur": 0.01, "n": 1},
+            journal_last=None,
+        )
+        lines = OllamaStatisticsTests.request_lines(ts)
+        with mock.patch.object(common, "boot_time", return_value=ts - 1000), \
+                mock.patch.object(common, "load_current_state", return_value=saved), \
+                mock.patch.object(ollama, "blob_names", return_value={}), \
+                mock.patch.object(ollama, "model_of", return_value="m"), \
+                mock.patch.object(
+                    ollama.subprocess, "Popen",
+                    return_value=self.fake_process(lines),
+                ):
+            result = ollama.collect_history()
+        self.assertEqual(result["total"]["eur"], 0.01)
+        self.assertEqual(result["total"]["n"], 1)
+        self.assertGreater(sum(result["day_gaps"].values()), 0)
+
+    def test_vllm_boot_change_keeps_total_but_discards_snapshot(self):
+        saved = vllm._new_history()
+        saved.update(
+            boot=10,
+            total={"eur": 0.456, "n": 7},
+            last_snapshot={"ts": 20, "counters": []},
+        )
+        saved["coverage"]["snapshots"] = 2
+        with mock.patch.object(common, "boot_time", return_value=30):
+            tracker = vllm.UsageTracker(state=saved)
+        self.assertEqual(tracker.history()["total"]["eur"], 0.456)
+        self.assertEqual(tracker.history()["total"]["n"], 7)
+        self.assertEqual(tracker.history()["boot"], 30)
+        self.assertIsNone(tracker.history()["last_snapshot"])
+        self.assertIsNone(tracker.previous)
+        self.assertGreater(sum(tracker.history()["day_gaps"].values()), 0)
 
 
 class RendererTests(unittest.TestCase):
@@ -1159,19 +1374,16 @@ class BackendSwitchTests(unittest.TestCase):
 
 class InteractiveSwitchTests(unittest.TestCase):
     def test_backend_shortcuts_are_not_mapped(self):
-        for key in ("\x0f", "\x16", "o", "O", "v", "V"):
+        for key in ("\x0f", "\x16", "o", "O", "v", "V", "q", "Q"):
             self.assertIsNone(main.key_action(key))
-        for key in ("q", "Q"):
-            self.assertEqual(main.key_action(key), "quit")
         self.assertIsNone(main.key_action(None))
 
-    def test_control_hint_names_menu_and_quit_keys(self):
+    def test_control_hint_names_only_menu(self):
         hint = common.control_hint()
-        self.assertTrue(hint.startswith(common.HINT))
-        self.assertIn("←=Menu", hint)
+        self.assertEqual(hint, f"{common.HINT}←=Menu{common.RST}")
+        self.assertNotIn("Q=Quit", hint)
         self.assertNotIn("Ctrl+O", hint)
         self.assertNotIn("Ctrl+V", hint)
-        self.assertIn("Q=Quit", hint)
 
     def test_once_run_uses_plain_output(self):
         backend = mock.Mock()
@@ -1192,7 +1404,8 @@ class InteractiveSwitchTests(unittest.TestCase):
         backend = mock.Mock()
         backend.name = "ollama"
         output = io.StringIO()
-        with mock.patch.object(main, "read_key", return_value="q"), \
+        with mock.patch.object(
+                main, "read_key", side_effect=KeyboardInterrupt()), \
                 mock.patch.object(main.sys, "stdout", new=output):
             result = main.run(backend, interactive=True)
         self.assertEqual(result, 0)
@@ -1206,7 +1419,8 @@ class InteractiveSwitchTests(unittest.TestCase):
         output = io.StringIO()
         with mock.patch.object(main, "TerminalInput", return_value=terminal), \
                 mock.patch.object(
-                    main, "read_key", side_effect=["\x0f", "\x16", "q"]
+                    main, "read_key",
+                    side_effect=["\x0f", "\x16", "q", "Q", KeyboardInterrupt()],
                 ), \
                 mock.patch.object(main.sys, "stdout", new=output):
             result = main.run(backend, interactive=True)
@@ -1215,14 +1429,20 @@ class InteractiveSwitchTests(unittest.TestCase):
         terminal.__enter__.assert_called_once_with()
         terminal.close.assert_called_once_with()
 
-    def test_run_quits_on_q(self):
+    def test_run_quits_on_menu_quit(self):
         backend = mock.Mock()
         backend.name = "ollama"
-        with mock.patch.object(main, "read_key", return_value="q"), \
+        backend.failed = False
+        terminal = mock.MagicMock()
+        keys = ["\x1b[D", "\x1b[B", "\x1b[B", "\x1b[B", "\r"]
+        with mock.patch.object(main, "TerminalInput", return_value=terminal), \
+                mock.patch.object(main, "read_key", side_effect=keys), \
+                mock.patch.object(main.common, "write_frame"), \
                 mock.patch.object(main.sys, "stdout", new=io.StringIO()):
             result = main.run(backend, interactive=True)
         self.assertEqual(result, 0)
         backend.close.assert_called_once_with()
+        terminal.close.assert_called_once_with()
 
     def test_successful_interactive_switch_restarts_target_view(self):
         with mock.patch.object(main, "make_backend") as make, \
@@ -1333,12 +1553,13 @@ class MenuTests(unittest.TestCase):
     def test_graph_settings_are_a_single_main_menu_item(self):
         self.assertEqual(
             [action for action, _ in main.MENU_ITEMS],
-            ["ollama", "vllm", "graph", "close"],
+            ["ollama", "vllm", "graph", "quit"],
         )
         main_text = "\n".join(
             main.menu_lines("vllm", main.GRAPH_SETTINGS_INDEX)
         )
         self.assertIn("Graph settings", main_text)
+        self.assertIn("Quit", main_text)
         self.assertNotIn("Graph narrower", main_text)
         self.assertEqual(
             main.GRAPH_MENU_ITEMS,
@@ -1394,7 +1615,7 @@ class MenuTests(unittest.TestCase):
         self.assertIsInstance(result, main.SwitchRequest)
         self.assertEqual(result.target, "ollama")
         self.assertEqual(main.activate_menu_item("vllm", "vllm"), "model_menu")
-        self.assertEqual(main.activate_menu_item("close", "vllm"), "close")
+        self.assertEqual(main.activate_menu_item("quit", "vllm"), "quit")
         self.assertEqual(main.activate_menu_item("graph", "vllm"), "graph_menu")
         self.assertEqual(main.activate_menu_item("back", "vllm"), "main_menu")
 
@@ -1402,12 +1623,13 @@ class MenuTests(unittest.TestCase):
         common.display.graph_visible = True
         backend = mock.Mock()
         backend.name = "vllm"
+        backend.monitor = mock.Mock(url="http://remote:9000", error=None, swap_status="")
         backend.failed = False
         terminal = mock.MagicMock()
         keys = (
             ["\x1b[D", "\x1b[B", "\r"]
             + ["\x1b[B"] * 4
-            + ["\r", "\x1b[D", "\x1b[D", "q"]
+            + ["\r", "\x1b[D", "\x1b[D", KeyboardInterrupt()]
         )
         with mock.patch.object(main, "TerminalInput", return_value=terminal), \
                 mock.patch.object(main, "read_key", side_effect=keys), \
@@ -1424,6 +1646,7 @@ class MenuTests(unittest.TestCase):
         ))
         last_frame = common.ANSI_ESCAPE.sub("", "\n".join(frames[-1]))
         self.assertTrue(last_frame.startswith("Menu"))
+        self.assertIn("vLLM", last_frame.splitlines()[1])
         backend.close.assert_called_once_with()
         terminal.close.assert_called_once_with()
 
@@ -1489,7 +1712,9 @@ class BackendDetectionTests(unittest.TestCase):
         self.assertIn("llm-top switch {ollama,vllm}", text)
         self.assertNotIn("Ctrl+O", text)
         self.assertNotIn("Ctrl+V", text)
-        self.assertIn("Q / Ctrl+C", text)
+        self.assertNotIn("Q / Ctrl+C", text)
+        self.assertNotIn("Q=Quit", text)
+        self.assertIn("Ctrl+C", text)
         self.assertIn("VLLM_API_KEY", text)
 
     def test_detects_only_vllm(self):

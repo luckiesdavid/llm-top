@@ -81,8 +81,82 @@ START = time.time()
 history = {
     "total": blank_usage(), "models": {}, "days": {},
     "boot": common.boot_time(), "first": None, "last": None,
-    "journal_first": None, "journal_last": None, "errors": 0,
+    "journal_first": None, "journal_last": None, "journal_cursor": None,
+    "day_gaps": {}, "errors": 0,
 }
+
+
+def _usage(value):
+    """Copy saved counters without recalculating any EUR values."""
+    result = blank_usage()
+    if isinstance(value, dict):
+        for key in common.USAGE_KEYS:
+            try:
+                result[key] = float(value.get(key, result[key]))
+            except (TypeError, ValueError):
+                pass
+    return result
+
+
+def _new_history():
+    return {
+        "version": 2,
+        "boot": common.boot_time(),
+        "total": blank_usage(), "models": {}, "days": {}, "day_gaps": {},
+        "first": None, "last": None,
+        "journal_first": None, "journal_last": None, "journal_cursor": None,
+        "errors": 0,
+    }
+
+
+def _normalize_history(state, boot=None):
+    """Preserve durable buckets and invalidate only unsafe journal positions.
+
+    A boot change invalidates counter/journal baselines, not the EUR history.
+    In particular, no old request is passed through ``request_usage`` again.
+    """
+    result = _new_history()
+    if not isinstance(state, dict):
+        state = {}
+    result["boot"] = state.get("boot", result["boot"])
+    result["total"] = _usage(state.get("total"))
+    for key in ("models", "days"):
+        values = state.get(key)
+        if isinstance(values, dict):
+            result[key] = {
+                str(name): _usage(usage) for name, usage in values.items()
+            }
+    gaps = state.get("day_gaps")
+    if isinstance(gaps, dict):
+        result["day_gaps"] = {
+            str(date): int(value) for date, value in gaps.items()
+            if isinstance(value, (int, float)) and value > 0
+        }
+    for key in ("first", "last", "journal_first", "journal_last"):
+        value = state.get(key)
+        result[key] = value if isinstance(value, (int, float)) else None
+    cursor = state.get("journal_cursor")
+    result["journal_cursor"] = cursor if isinstance(cursor, str) and cursor else None
+    try:
+        result["errors"] = max(0, int(state.get("errors", 0)))
+    except (TypeError, ValueError):
+        pass
+    changed = boot is not None and result.get("boot") != boot
+    if changed:
+        # A cursor or timestamp from an earlier boot cannot safely delimit new
+        # requests. Keep every persisted bucket, but do not subtract/replay it.
+        result["boot"] = boot
+        result["journal_cursor"] = None
+        result["journal_last"] = None
+        date = time.strftime("%Y-%m-%d")
+        result["day_gaps"][date] = result["day_gaps"].get(date, 0) + 1
+    return result
+
+
+def _mark_history_gap(date=None):
+    date = date or time.strftime("%Y-%m-%d")
+    history["day_gaps"][date] = history["day_gaps"].get(date, 0) + 1
+
 
 # --- Which log line belongs to which model? ------------------------------------------------------
 # All llama-server runners write to the same log without model names.
@@ -296,12 +370,25 @@ def slot(model, i):
     return slots.setdefault((model, i), {"state": "idle", "task": None, "ts": 0})
 
 
-def _finish_pending(key, ts):
+def _request_should_count(info, account, incremental):
+    """Return whether an observed request may be added to durable history.
+
+    During an incremental read, a request must have displayed its start line in
+    that read. Otherwise it may already have been counted before the saved
+    journal position; an orphan stop/eval line is therefore only context.
+    """
+    return account and (
+        not incremental or bool(info.get("start_after_position"))
+    )
+
+
+def _finish_pending(key, ts, account=True, incremental=False):
     """Account for a request without a stop as incomplete.
 
     When the same slot/task ID changes or an isolated journal analysis ends,
     known token counts must not simply be lost. The request deliberately gets
-    no EUR equivalent because its end is unknown.
+    no EUR equivalent because its end is unknown. Context-only requests are
+    discarded without being added to the persisted totals.
     """
     info = pending.pop(key, None)
     if info is None:
@@ -310,8 +397,9 @@ def _finish_pending(key, ts):
     info["task"] = key[1]
     start = info.get("start", ts)
     info["time"] = time.strftime("%H:%M:%S", time.localtime(start))
-    count_today(info, start)
-    done.appendleft(info)
+    if _request_should_count(info, account, incremental):
+        count_today(info, start)
+        done.appendleft(info)
     guess_model.pop(key, None)
     assigned.pop(key, None)
 
@@ -347,7 +435,13 @@ def _duplicate_line(raw, key=None, serial=None):
     return False
 
 
-def handle(raw):
+def handle(raw, account=True, incremental=False):
+    """Parse one journal line, optionally adding a new request to history.
+
+    ``account=False`` is used for old journal context. ``incremental=True``
+    additionally requires an observed start line, preventing an old request
+    from being completed a second time after a cursor/timestamp boundary.
+    """
     raw = raw.rstrip("\n")
     m = RE_LINE.match(raw)
     if not m:
@@ -419,7 +513,9 @@ def handle(raw):
 
     if new_request:
         if current is not None:
-            _finish_pending(key, ts)
+            _finish_pending(
+                key, ts, account=account, incremental=incremental
+            )
         completed_at.pop(key, None)
         # The runner heuristic must also end with the old lifecycle. The
         # lifecycle ID prevents identical stop values from the old request from
@@ -454,6 +550,8 @@ def handle(raw):
 
     if g:
         pend().setdefault("start", ts)
+        if incremental:
+            pend()["start_after_position"] = True
         pend()["prompt"] = int(g.group(2))
         s.update(state="prefill", task=task, prompt=int(g.group(2)), pp_prog=0.0,
                  pp_tps=None, ts=ts, n_gen=0, tg=None, tg3=None)
@@ -488,11 +586,14 @@ def handle(raw):
         info = pending.pop(key, {"slot": sid, "model": model, "start": ts})
         info["task"], info["time"] = task, time.strftime("%H:%M:%S", time.localtime(ts))
         completed_at[key] = ts
-        # Every stop is a completed request lifecycle, even without an eval
-        # line (prefill-only or abort). Known tokens are retained while
-        # request_usage() marks missing values as incomplete.
-        count_today(info, ts)
-        done.appendleft(info)
+        # Every newly observed stop is a completed request lifecycle, even
+        # without an eval line (prefill-only or abort). Known tokens are
+        # retained while request_usage() marks missing values as incomplete.
+        # An incremental orphan stop may belong to an already counted request,
+        # so it remains parser context and is not added to history again.
+        if _request_should_count(info, account, incremental):
+            count_today(info, ts)
+            done.appendleft(info)
         guess_model.pop(key, None)
         assigned.pop(key, None)
         s.update(state="idle", task=None, ts=ts)
@@ -577,8 +678,8 @@ def count_today(info, ts):
         today["date"] = date
 
 
-def _reset_history_parser():
-    """Reset the global parser for an isolated full journal analysis."""
+def _reset_history_parser(state=None, boot=None):
+    """Reset parser state while retaining durable persisted history buckets."""
     global slots, done, pending, request_serial, seen_completions, completed_at
     global seen_lines, seen_line_order, today, runners, log_runners
     global task_model, guess_model, assigned, _blob_names, _learned
@@ -591,7 +692,6 @@ def _reset_history_parser():
     completed_at = {}
     seen_lines = set()
     seen_line_order = deque()
-    today = dict(blank_usage(), date=time.strftime("%Y-%m-%d"))
     runners = []
     log_runners = []
     task_model = {}
@@ -600,30 +700,40 @@ def _reset_history_parser():
     _blob_names = {}
     _learned = {}
     _last_poll = 0.0
-    history = {
-        "total": blank_usage(), "models": {}, "days": {},
-        "boot": common.boot_time(), "first": None, "last": None,
-        "journal_first": None, "journal_last": None, "errors": 0,
-    }
-    # All journal lines are historical; no /slots queries from the running
-    # backend are used for long-term statistics.
+    history = _normalize_history(state, boot=boot)
+    date = time.strftime("%Y-%m-%d")
+    today = dict(blank_usage(), date=date)
+    if date in history["days"]:
+        today.update(history["days"][date])
+        today["date"] = date
+    # All journal lines in a finite analysis are historical; no /slots queries
+    # from the running backend are used for old requests.
     START = float("inf")
     _history_offline = True
 
 
 def collect_history():
-    """Read the current PGX boot's Ollama journal for long-term statistics.
+    """Incrementally read Ollama's journal without replaying saved requests.
 
-    This function changes parser state and is intended for a separate process
-    or a one-shot statistics run. Older boots are not included as the current
-    PGX run.
+    The persisted timestamp is a strict accounting boundary. Earlier lines
+    still populate runner/model context, but ``account=False`` keeps them out
+    of every EUR/token bucket. If no trustworthy boundary exists, the whole
+    finite journal is context only and a gap is recorded instead of inventing
+    costs for an unknown period.
     """
-    _reset_history_parser()
     boot = common.boot_time()
-    history["boot"] = boot
+    _reset_history_parser(
+        common.load_current_state("ollama-history"), boot=boot
+    )
+    position = history.get("journal_last")
+    if not isinstance(position, (int, float)):
+        position = None
     _blob_names.update(blob_names(use_api=False))
     _blob_names["_t"] = time.time()
-    command = ["journalctl", "-u", "ollama", "-o", "short-unix", "--no-pager"]
+    command = [
+        "journalctl", "-u", "ollama", "-o", "short-unix", "--no-pager",
+        "--show-cursor",
+    ]
     if boot is not None:
         command += ["--since", f"@{boot}"]
     process = subprocess.Popen(
@@ -634,13 +744,25 @@ def collect_history():
         encoding="utf-8",
         errors="replace",
     )
+    cursor = None
+    saw_lines = False
     try:
         for line in process.stdout:
-            match = RE_LINE.match(line)
-            if match and boot is not None and float(match.group(1)) < boot:
+            if line.startswith("-- cursor: "):
+                cursor = line[11:].strip()
                 continue
+            match = RE_LINE.match(line)
+            if not match:
+                continue
+            ts = float(match.group(1))
+            if boot is not None and ts < boot:
+                continue
+            saw_lines = True
+            account = position is not None and ts > position
             try:
-                handle(line.rstrip("\n"))
+                handle(
+                    line.rstrip("\n"), account=account, incremental=account
+                )
             except Exception:
                 history["errors"] += 1
     finally:
@@ -648,10 +770,18 @@ def collect_history():
         returncode = process.wait()
     if returncode:
         raise RuntimeError(f"journalctl exited with status {returncode}")
-    # Requests without a stop in the read journal section still have known
-    # token values. They are retained as incomplete but are not priced.
+    # Only requests whose start was observed after the saved boundary may be
+    # finished as incomplete. Old pending requests remain context and are not
+    # counted a second time.
     for key in list(pending):
-        _finish_pending(key, history["journal_last"] or time.time())
+        _finish_pending(
+            key, history["journal_last"] or time.time(),
+            account=position is not None, incremental=True,
+        )
+    if cursor:
+        history["journal_cursor"] = cursor
+    if position is None and saw_lines:
+        _mark_history_gap()
     return history
 
 
@@ -670,7 +800,9 @@ class HistoryCollector:
     """Analyze the Ollama journal in a separate process without a live parser."""
 
     def __init__(self):
-        self.result = common.load_current_state("ollama-history")
+        self.result = _normalize_history(
+            common.load_current_state("ollama-history"), boot=common.boot_time()
+        )
         self.fresh = False
         self.error = None
         self.process = None
@@ -682,7 +814,10 @@ class HistoryCollector:
         """Prefer freshly read values over the persisted state."""
         if self.fresh:
             return self.result
-        return common.load_current_state("ollama-history") or self.result
+        raw = common.load_current_state("ollama-history")
+        if raw:
+            return _normalize_history(raw, boot=common.boot_time())
+        return self.result
 
     def start(self):
         """Update the journal in the background at most once per minute."""
@@ -715,7 +850,9 @@ class HistoryCollector:
                     data.get("error") or error_output.strip()
                     or f"History process exited with status {process.returncode}"
                 )
-            self.result = data["history"]
+            self.result = _normalize_history(
+                data["history"], boot=common.boot_time()
+            )
             self.fresh = True
             common.save_state("ollama-history", self.result)
             self.error = None
@@ -771,6 +908,7 @@ def render(
     if vllm_history is None:
         vllm_history = common.load_current_state("vllm-history")
     o = common.system_header(model, model_gb)
+    o.insert(1, common.api_line("Ollama", 11434))
     prices = [f"{short(r['name'])} {p[0]:g}/{p[1]:g}" for r in runners if (p := price_of(r["name"]))]
     pl = f"API €/1M In/Out: {' · '.join(prices) if prices else 'not configured (PRICES)'}"
     o.append(pl if len(pl) <= W else pl[:W - 1] + '…')
@@ -867,7 +1005,10 @@ class OllamaBackend:
     def start(self):
         """Read the current boot and then start live following."""
         global START
-        _reset_history_parser()
+        boot = common.boot_time()
+        _reset_history_parser(
+            common.load_current_state("ollama-history"), boot=boot
+        )
         _blob_names.update(blob_names(use_api=False))
         _blob_names["_t"] = time.time()
         self.error = None
@@ -886,7 +1027,9 @@ class OllamaBackend:
         def reader():
             global START, _history_offline
             try:
-                boot = common.boot_time()
+                position = history.get("journal_last")
+                if not isinstance(position, (int, float)):
+                    position = None
                 initial_args = ["--since", f"@{boot}"] if boot is not None else []
                 process = jc(*initial_args, "--show-cursor")
                 self.procs.append(process)
@@ -894,16 +1037,29 @@ class OllamaBackend:
                 for line in process.stdout:
                     if line.startswith("-- cursor: "):
                         cursor = line[11:].strip()
-                    else:
-                        try:
-                            # Read the baseline directly and before following,
-                            # so baseline and live values cannot overlap through
-                            # a second journal run.
-                            handle(line.rstrip("\n"))
-                        except Exception:
-                            history["errors"] += 1
+                        continue
+                    match = RE_LINE.match(line)
+                    account = False
+                    if match:
+                        ts = float(match.group(1))
+                        account = position is not None and ts > position
+                    try:
+                        # Old lines provide parser context only. A request is
+                        # counted only after its observed start is beyond the
+                        # saved journal position.
+                        handle(
+                            line.rstrip("\n"), account=account,
+                            incremental=account,
+                        )
+                    except Exception:
+                        history["errors"] += 1
                 if process.wait():
                     raise RuntimeError("journalctl history lookup failed")
+                if cursor:
+                    history["journal_cursor"] = cursor
+                follow_position = history.get("journal_last")
+                if not isinstance(follow_position, (int, float)):
+                    follow_position = position
 
                 # Manifests and names learned from the journal are sufficient
                 # for new runners; no running Ollama API is needed for history.
@@ -927,7 +1083,13 @@ class OllamaBackend:
                 )
                 self.procs.append(process)
                 for line in process.stdout:
-                    self.lines.put(line)
+                    match = RE_LINE.match(line)
+                    account = True
+                    if match and follow_position is not None:
+                        account = float(match.group(1)) > follow_position
+                    # Carry the boundary decision with the line. The consumer
+                    # must not re-read persisted history or replay old totals.
+                    self.lines.put((line, account))
             except Exception as error:
                 self.error = f"could not start journalctl: {error}"
                 self.ready.set()
@@ -947,16 +1109,21 @@ class OllamaBackend:
         # indefinitely.
         for _ in range(1000):
             try:
-                line = self.lines.get_nowait()
+                item = self.lines.get_nowait()
             except queue.Empty:
                 break
-            if line is None:
+            if item is None:
                 self.error = (
                     "journalctl stopped – permission denied? Start it with sudo "
                     "or add the user to the systemd-journal group."
                 )
                 return
-            handle(line.rstrip("\n"))
+            if isinstance(item, tuple):
+                line, account = item
+            else:
+                # Keep compatibility with callers that inject plain log lines.
+                line, account = item, True
+            handle(line.rstrip("\n"), account=account, incremental=account)
         now = time.time()
         if now - self.last_history_save >= 5:
             try:

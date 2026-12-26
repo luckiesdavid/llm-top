@@ -40,6 +40,13 @@ to a terminal. They are also removed automatically for redirected output.
 `--backend auto`, no backend is guessed when both are reachable at the same
 time; an explicit selection is then required.
 
+The second line shows the monitored backend and its OpenAI base URL in the
+dashboard, menus and one-shot output. For local defaults, `LAN` means the
+machine can connect to its own default-route IPv4 address on port 8000 or
+11434. Check firewall access from the client separately. With `local`, use
+the loopback URL on the server or through SSH. The LAN IP identifies the
+SSH host. Custom vLLM URLs use the configured address.
+
 ## Switching backends
 
 The running monitor view shows a dimmed hint at the bottom, separated by a blank
@@ -48,11 +55,11 @@ line. **Left arrow (←)** opens a menu for switching between **Ollama** and
 height, and visibility. The size actions are labelled `small`, `wide`, `short`,
 and `high`; the default graph size is **56 × 6** (width × height).
 **Up/Down** navigate, **Enter** activates an item, and **←** or **Esc** closes
-the main menu or returns from the submenu. Backend switches are made through
-that menu. **Q** and **Ctrl+C** quit the monitor. Before an interactive switch, a
-confirmation prompt appears. **No** (the default), EOF, or **Ctrl+C** at that
-prompt cancels the switch and keeps the current view. The one-shot commands
-below do not prompt.
+the main menu or returns from the submenu. Backend switches and **Quit** are
+available through that menu. **Ctrl+C** also quits the monitor. Before an
+interactive switch, a confirmation prompt appears. **No** (the default), EOF, or
+**Ctrl+C** at that prompt cancels the switch and keeps the current view. The
+one-shot commands below do not prompt.
 
 Graph size and visibility settings last only for the current session. They
 survive backend switches within the same process, but are reset after a restart
@@ -97,7 +104,7 @@ switch, and afterwards when Ollama is paused and a vLLM container is running.
 paused** on the right in bright red. The status is shown in both backend views.
 
 The [llm-top.sh](./llm-top.sh) launcher opens a terminal window when needed and
-forwards arguments. Quit with **Q** or **Ctrl+C**.
+forwards arguments. Quit with **Quit** in the menu or **Ctrl+C**.
 
 ## Structure
 
@@ -137,21 +144,23 @@ For Alibaba Cloud, local prefix cache hits use the implicit cache rate.
 | GPT-OSS 120B | 0.15 | 0.015 | 0.60 | [Fireworks via LiteLLM](https://models.litellm.ai/models/gpt-oss-120b) |
 
 Both backend views show a shared EUR line at the top:
-`today … · week … · total …`. The week runs from Monday through Sunday; each
-number sums the known values from both backends.
+`today … · week … · total …`. `today` and `week` remain limited to their
+respective dates; the week runs from Monday through Sunday. Each number sums
+the known values from both backends.
 
-- Ollama analyzes the journal since the current PGX boot. Older boots are not
-  included. Known tokens from incomplete requests remain in token totals but do
-  not receive an estimated EUR cost.
+- Ollama incrementally analyzes journal lines after the saved timestamp.
+  Older lines provide context only and cannot add costs twice. Persisted
+  totals survive PGX boots; without a trustworthy position, no new EUR values
+  are invented.
 - vLLM stores aggregated `/metrics` snapshots in XDG state. The first sample is
-  only a baseline; only observed, nonnegative counter deltas are counted. Values
-  before monitor or server startup, restarts, missing periods, and midnight
-  boundaries are not extrapolated.
+  only a baseline; only observed, nonnegative counter deltas are counted. A PGX
+  reboot discards the old snapshot but keeps persisted totals. Missing periods
+  and midnight boundaries are not extrapolated.
 
-**total** is therefore the known subtotal for the current PGX boot, not a complete
-sum across earlier boots. `≥` marks missing or unpriceable values; missing periods
-are not estimated. The hourly display remains a snapshot and requires two
-samples.
+**total** is the durable known subtotal across restarts and PGX boots. Existing
+persisted EUR values are not repriced. `≥` marks missing or unpriceable values;
+missing periods are not estimated. The hourly display remains a snapshot and
+requires two samples.
 
 ## Installation as a command
 
