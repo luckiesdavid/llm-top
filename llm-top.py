@@ -47,6 +47,7 @@ MENU_ITEMS = (
     ("ollama", "Switch to Ollama"),
     ("vllm", "Switch to vLLM  →"),
     ("graph", "Graph settings"),
+    ("kv", "vLLM KV cache  →"),
     ("quit", "Quit"),
 )
 GRAPH_MENU_ITEMS = (
@@ -94,7 +95,7 @@ def refresh_models():
         catalog_error = ""
     VLLM_MODELS.clear()
     VLLM_MODELS.update(models)
-    MENUS["model_menu"] = (*models.items(), ("back", "Back"))
+    MENUS["model_menu"] = (*models.items(), (None, "Back"))
 
 
 refresh_models()
@@ -185,24 +186,94 @@ def key_action(key):
     return SPECIAL_KEYS.get(key)
 
 
-def menu_lines(backend_name, selected, graph_menu=False, model_menu=False, active=None):
+def menu_items(backend_name, submenu=None):
+    if submenu is None and backend_name == "vllm":
+        return (*MENU_ITEMS[:-2], ("test_prompt", "Test prompt"), *MENU_ITEMS[-2:])
+    return MENUS[submenu]
+
+
+def prompt_dialog(monitor, terminal, plain):
+    """Temporarily restore line editing and keep the result until Enter."""
+    terminal.close()
+    try:
+        if not plain:
+            sys.stdout.write("\033[?25h")
+        model = monitor.models[0] if monitor.models else None
+        common.write_frame(["vLLM · Test prompt", f"Model: {model or '-'}", ""],
+                           plain=plain)
+        if monitor.swap_status or not model or model == "?":
+            print(monitor.swap_status or "No model available")
+        else:
+            prompt = input("Prompt (empty to cancel): ").strip()
+            if not prompt:
+                return
+            visible_prompt = "".join(c for c in prompt if c.isprintable())
+            common.write_frame(["vLLM · Test prompt", f"Model: {model}", "",
+                                f"Prompt: {visible_prompt}", "", "Answer (Ctrl+C to cancel):"],
+                               plain=plain)
+
+            def show_chunk(chunk):
+                text = "".join(c for c in chunk if c.isprintable() or c in "\n\t")
+                print(text, end="", flush=True)
+
+            start = time.monotonic()
+            try:
+                result = monitor.test_prompt(model, prompt, show_chunk)
+                elapsed = time.monotonic() - start
+                tokens = result.tokens
+                rate = (f"{tokens / elapsed:.2f}" if tokens is not None and elapsed > 0
+                        else "n/a")
+                count = tokens if tokens is not None else "n/a"
+                print(f"\n\n{count} output tokens · {elapsed:.2f} s · {rate} t/s (end-to-end)")
+                if result.finish == "length":
+                    print("Token limit reached. Try a shorter prompt or request a shorter reply.")
+                elif not result.answer:
+                    print(f"No visible reply (finish reason: {result.finish or 'unknown'}).")
+                elif result.finish not in (None, "stop"):
+                    print(f"Finish reason: {result.finish}")
+            except (OSError, ValueError) as error:
+                print(f"\nTest failed: {error}")
+        input("\nEnter to return to menu ")
+    except (KeyboardInterrupt, EOFError):
+        pass
+    finally:
+        terminal.__enter__()
+        if not plain:
+            sys.stdout.write("\033[?25l\033[2J")
+
+
+def menu_lines(backend_name, selected, graph_menu=False, model_menu=False,
+               active=None, samples=None):
     """Build the main menu or a submenu."""
     settings = common.display
     visibility = "visible" if settings.graph_visible else "hidden"
     if model_menu:
         items = MENUS["model_menu"]
         title = "Switch to vLLM"
-        hint = catalog_error or "Only the selected model will be available via the API."
+        hint = catalog_error
+        if not catalog_error:
+            import llm_top_kv
+            used, total = common.ram()
+            hint = f"System RAM now {used:.1f} / {total:.1f} GiB"
+            if backend_name == "vllm" and isinstance(samples, dict):
+                usage = vllm.metric_sum(samples, "vllm:kv_cache_usage_perc")
+                if usage is not None:
+                    hint += f" · Active KV {usage:.1%} used"
     else:
-        items = GRAPH_MENU_ITEMS if graph_menu else MENU_ITEMS
+        items = GRAPH_MENU_ITEMS if graph_menu else menu_items(backend_name)
         title = "Graph settings" if graph_menu else "Menu"
         hint = f"Graph {settings.graph_width} × {settings.graph_height} · {visibility}"
     lines = [f"{common.BOLD}{title}{common.RST}", f"{common.DIM}{hint}{common.RST}", ""]
+    if model_menu and not catalog_error:
+        lines.extend(["Next load · RAM~ = weight files + KV, excluding runtime overhead",
+                      f"  {'Model':<34} {llm_top_kv.MEMORY_HEADER}"])
     for index, (action, label) in enumerate(items):
         if action == "graph_toggle":
             label = "Show graph" if not settings.graph_visible else "Hide graph"
         if action is not None and action == (active if model_menu else backend_name):
             label += " (active)"
+        if model_menu and action is not None and not catalog_error:
+            label = f"{label[:34]:<34} {llm_top_kv.memory_columns(action)}"
         prefix = "> " if index == selected else "  "
         color = common.CYN if index == selected else ""
         lines.append(f"{color}{prefix}{label}{common.RST}")
@@ -254,8 +325,6 @@ def activate_menu_item(item, backend_name):
     if item == "vllm":
         refresh_models()
         return "model_menu"
-    if item in VLLM_MODELS:
-        return SwitchRequest("vllm", item)
     if item == "ollama":
         if item != backend_name:
             return SwitchRequest(item)
@@ -388,6 +457,7 @@ def run(backend, once=False, interactive=None, notice=None):
     menu_selected = 0
     confirm_request = None
     confirm_force = False
+    cache_menu = None
     try:
         if terminal is not None:
             terminal.__enter__()
@@ -411,10 +481,13 @@ def run(backend, once=False, interactive=None, notice=None):
                 )
                 lines.insert(1, bold_line(menu_endpoint(backend)))
                 common.write_frame(lines, plain=plain)
+            elif cache_menu is not None:
+                common.write_frame(cache_menu.lines(), plain=plain)
             elif menu_open:
                 lines = menu_lines(
                     backend.name, menu_selected, graph_menu=submenu == "graph_menu",
                     model_menu=submenu == "model_menu", active=active,
+                    samples=getattr(getattr(backend, "monitor", None), "samples", None),
                 )
                 lines.insert(1, menu_endpoint(backend))
                 common.write_frame(lines, plain=plain)
@@ -426,6 +499,10 @@ def run(backend, once=False, interactive=None, notice=None):
             if not interactive:
                 time.sleep(POLL_INTERVAL)
             action = key_action(key)
+            if cache_menu is not None:
+                if cache_menu.handle(action, key):
+                    cache_menu = None
+                continue
             if confirm_request is not None:
                 if confirm_force:
                     if action == "enter" or key in ("y", "Y"):
@@ -447,7 +524,7 @@ def run(backend, once=False, interactive=None, notice=None):
                     menu_open = True
                     menu_selected = 0 if backend.name == "ollama" else 1
                 continue
-            items = MENUS[submenu]
+            items = menu_items(backend.name, submenu)
             if action in ("left", "escape"):
                 if submenu:
                     menu_selected = PARENT_INDEX[submenu]
@@ -460,8 +537,19 @@ def run(backend, once=False, interactive=None, notice=None):
                 menu_selected = (menu_selected + 1) % len(items)
             elif action == "enter":
                 item = items[menu_selected][0]
-                if submenu == "model_menu" and item not in (None, "back"):
+                if submenu == "model_menu" and item is not None:
                     confirm_request = SwitchRequest("vllm", item)
+                    continue
+                if submenu is None and item == "kv":
+                    refresh_models()
+                    if catalog_error:
+                        submenu, menu_selected = "model_menu", 0
+                    else:
+                        from llm_top_kv_menu import CacheMenu
+                        cache_menu = CacheMenu(VLLM_MODELS, active)
+                    continue
+                if item == "test_prompt":
+                    prompt_dialog(backend.monitor, terminal, plain)
                     continue
                 result = activate_menu_item(item if item is not None else "back", backend.name)
                 if isinstance(result, SwitchRequest):
@@ -493,6 +581,13 @@ def run(backend, once=False, interactive=None, notice=None):
                 # Terminal cleanup is more important than a cleanup error.
                 pass
         finally:
+            try:
+                # The vLLM view uses a child process for Ollama history. Stop
+                # it before a backend switch or process exit can start another
+                # writer to the same state file.
+                ollama.close_history_collector()
+            except Exception:
+                pass
             if terminal is not None:
                 terminal.close()
             if not plain:

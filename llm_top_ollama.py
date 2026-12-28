@@ -27,6 +27,7 @@ import urllib.request
 from collections import deque
 
 import llm_top_common as common
+import llm_top_usage as usage_pricing
 
 STALE_S = 8  # after this long without a new log line, the slot is idle
 
@@ -628,12 +629,16 @@ def request_usage(info):
     usage.update(n=1, **{"in": tin, "out": tout})
     if model == "?":
         usage["unknown"] = 1
-    price = price_of(model)
     cost = None
-    # If a token value is missing, even the known part cannot be shown as a
-    # full API equivalent. Known tokens remain in the statistics.
-    if price is not None and not incomplete:
-        cost = (tin * price[0] + tout * price[1]) / 1e6
+    # Only a complete request gets a new calculated cost.  In particular, do
+    # not turn progress-only values or an unknown model into a partial price.
+    # Ollama exposes no cache-creation or reasoning category here, so the
+    # calculator receives all prompt tokens as uncached input and zero for the
+    # other categories; reasoning, when present, remains part of output.
+    if not incomplete:
+        priced = usage_pricing.price_prompt_generation(model, tin, tout)
+        if priced is not None and priced["costSource"] == "modelPriced":
+            cost = priced["costEur"]
     if cost is None:
         usage["unpriced"] = 1
     else:
@@ -786,9 +791,16 @@ def collect_history():
 
 
 def _history_main():
-    """Provide the JSON interface for asynchronous analysis in the monitor."""
+    """Provide the JSON interface for asynchronous analysis in the monitor.
+
+    The child owns the complete read/modify/write transaction.  In particular,
+    it must reload the state after acquiring the lock: a parent which saved its
+    earlier snapshot here could overwrite requests recorded by another writer.
+    """
     try:
-        result = collect_history()
+        with common.state_lock("ollama-history"):
+            result = collect_history()
+            common.save_state("ollama-history", result)
     except Exception as error:
         print(json.dumps({"ok": False, "error": str(error)}, ensure_ascii=False))
         return 1
@@ -809,6 +821,7 @@ class HistoryCollector:
         self.thread = None
         self.last_start = 0.0
         self._lock = threading.Lock()
+        self._closing = threading.Event()
 
     def current(self):
         """Prefer freshly read values over the persisted state."""
@@ -828,22 +841,30 @@ class HistoryCollector:
             return
         self.last_start = now
         self.error = None
+        self._closing.clear()
         self.thread = threading.Thread(target=self._run, daemon=True)
         self.thread.start()
 
     def _run(self):
         try:
-            process = subprocess.Popen(
-                [sys.executable, os.path.abspath(__file__), "--history"],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-            )
+            # Register the child while holding the same lock used by close().
+            # Otherwise close() can snapshot process=None just before Popen and
+            # return while a writer is starting.
             with self._lock:
+                if self._closing.is_set():
+                    return
+                process = subprocess.Popen(
+                    [sys.executable, os.path.abspath(__file__), "--history"],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                )
                 self.process = process
             output, error_output = process.communicate()
+            if self._closing.is_set():
+                return
             data = json.loads(output)
             if process.returncode or not data.get("ok"):
                 raise RuntimeError(
@@ -854,19 +875,40 @@ class HistoryCollector:
                 data["history"], boot=common.boot_time()
             )
             self.fresh = True
-            common.save_state("ollama-history", self.result)
+            # The child saved the reloaded state while holding the state lock.
+            # Saving this parent's snapshot here could discard a newer update.
             self.error = None
         except Exception as error:
-            self.error = str(error)
+            if not self._closing.is_set():
+                self.error = str(error)
         finally:
             with self._lock:
                 self.process = None
 
     def close(self):
+        """Stop a child and wait until it can no longer write history."""
+        self._closing.set()
         with self._lock:
             process = self.process
+            thread = self.thread
         if process is not None and process.poll() is None:
-            process.terminate()
+            try:
+                process.terminate()
+            except OSError:
+                pass
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=2)
+            if thread.is_alive() and process is not None:
+                try:
+                    if process.poll() is None:
+                        process.kill()
+                except OSError:
+                    pass
+                # A killed journal child closes its pipes and lets communicate()
+                # return. Do not leave a writer running after the lock is closed.
+                thread.join()
+        with self._lock:
+            self.process = None
 
 
 _history_collector = None
@@ -878,6 +920,12 @@ def history_collector():
     if _history_collector is None:
         _history_collector = HistoryCollector()
     return _history_collector
+
+
+def close_history_collector():
+    """Close the process-wide collector during backend lifecycle cleanup."""
+    if _history_collector is not None:
+        _history_collector.close()
 
 
 model_gb = 0.0  # total size of loaded models according to `ollama ps`
@@ -909,7 +957,7 @@ def render(
         vllm_history = common.load_current_state("vllm-history")
     o = common.system_header(model, model_gb)
     o.insert(1, common.api_line("Ollama", 11434))
-    prices = [f"{short(r['name'])} {p[0]:g}/{p[1]:g}" for r in runners if (p := price_of(r["name"]))]
+    prices = [f"{short(r['name'])} {p[0]:g}/{p[1]:g}" for r in runners if (p := usage_pricing.eur_rates_for_model(r["name"]))]
     pl = f"API €/1M In/Out: {' · '.join(prices) if prices else 'not configured (PRICES)'}"
     o.append(pl if len(pl) <= W else pl[:W - 1] + '…')
     if error:
@@ -939,7 +987,7 @@ def render(
                 row = f"{GRN}{'gen':<8}{'…':>7}{RST}{'…':>7}{'…':>8}  {'':<15}"
             else:
                 total3 += s["tg3"]; total += s["tg"]
-                if (p := price_of(key[0])):
+                if (p := usage_pricing.eur_rates_for_model(key[0])):
                     eur_h += s["tg3"] * 3600 / 1e6 * p[1]
                 row = f"{GRN}{'gen':<8}{s['tg3']:>7.1f}{RST}{s['tg']:>7.1f}{s['n_gen']:>8}  {'':<15}"
         elif st == "prefill":
@@ -1001,10 +1049,86 @@ class OllamaBackend:
         self.reader_thread = None
         self.ready = threading.Event()
         self.notice = None
+        self.history_lock = None
+        self._closing = threading.Event()
+        self._closed = False
+
+    def _save_history(self):
+        """Save only while this backend owns the interprocess transaction."""
+        if self.history_lock is None or not self.history_lock.acquired:
+            return
+        try:
+            common.save_state("ollama-history", history)
+        except OSError:
+            pass
+
+    def _handle_item(self, item):
+        """Consume one queued line; return false for the reader sentinel."""
+        if item is None:
+            return False
+        if isinstance(item, tuple):
+            line, account = item
+        else:
+            # Keep compatibility with callers that inject plain log lines.
+            line, account = item, True
+        handle(line.rstrip("\n"), account=account, incremental=account)
+        return True
+
+    def _drain_items(self):
+        """Consume all lines already queued by a stopped reader."""
+        while True:
+            try:
+                item = self.lines.get_nowait()
+            except queue.Empty:
+                return
+            # The sentinel only marks the end of the reader's output. Lines
+            # before it must still be accounted before the final save.
+            self._handle_item(item)
+
+    def _stop_readers(self):
+        """Stop journal readers and wait before the final history save."""
+        self._closing.set()
+        for process in list(self.procs):
+            try:
+                if process.poll() is None:
+                    process.terminate()
+            except (OSError, AttributeError):
+                pass
+        thread = self.reader_thread
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=2)
+            if thread.is_alive():
+                # A termination request can be delayed while journalctl is
+                # starting. Kill the remaining child rather than saving while
+                # its reader can still modify the parser state.
+                for process in list(self.procs):
+                    try:
+                        if process.poll() is None:
+                            process.kill()
+                    except (OSError, AttributeError):
+                        pass
+                thread.join()
+        # Also catch a process appended just after the first snapshot.
+        for process in list(self.procs):
+            try:
+                if process.poll() is None:
+                    process.terminate()
+            except (OSError, AttributeError):
+                pass
 
     def start(self):
         """Read the current boot and then start live following."""
         global START
+        # A vLLM view may have a background collector. It must finish before
+        # this process becomes the sole owner of the Ollama history transaction.
+        close_history_collector()
+        self.history_lock = common.state_lock("ollama-history")
+        self.history_lock.acquire()
+        self._closed = False
+        self._closing.clear()
+        self.lines = queue.Queue()
+        self.procs = []
+        self.reader_thread = None
         boot = common.boot_time()
         _reset_history_parser(
             common.load_current_state("ollama-history"), boot=boot
@@ -1027,14 +1151,20 @@ class OllamaBackend:
         def reader():
             global START, _history_offline
             try:
+                if self._closing.is_set():
+                    return
                 position = history.get("journal_last")
                 if not isinstance(position, (int, float)):
                     position = None
                 initial_args = ["--since", f"@{boot}"] if boot is not None else []
                 process = jc(*initial_args, "--show-cursor")
                 self.procs.append(process)
+                if self._closing.is_set():
+                    process.terminate()
                 cursor = None
                 for line in process.stdout:
+                    if self._closing.is_set():
+                        break
                     if line.startswith("-- cursor: "):
                         cursor = line[11:].strip()
                         continue
@@ -1053,6 +1183,8 @@ class OllamaBackend:
                         )
                     except Exception:
                         history["errors"] += 1
+                if self._closing.is_set():
+                    return
                 if process.wait():
                     raise RuntimeError("journalctl history lookup failed")
                 if cursor:
@@ -1072,17 +1204,20 @@ class OllamaBackend:
                 poll_slots()
                 START = time.time()
                 self.ready.set()
-                try:
-                    common.save_state("ollama-history", history)
-                except OSError:
-                    pass
+                self._save_history()
 
+                if self._closing.is_set():
+                    return
                 process = jc(
                     "-f",
                     *(["--after-cursor", cursor] if cursor else ["-n", "0"]),
                 )
                 self.procs.append(process)
+                if self._closing.is_set():
+                    process.terminate()
                 for line in process.stdout:
+                    if self._closing.is_set():
+                        break
                     match = RE_LINE.match(line)
                     account = True
                     if match and follow_position is not None:
@@ -1091,7 +1226,8 @@ class OllamaBackend:
                     # must not re-read persisted history or replay old totals.
                     self.lines.put((line, account))
             except Exception as error:
-                self.error = f"could not start journalctl: {error}"
+                if not self._closing.is_set():
+                    self.error = f"could not start journalctl: {error}"
                 self.ready.set()
             finally:
                 self.lines.put(None)
@@ -1112,24 +1248,15 @@ class OllamaBackend:
                 item = self.lines.get_nowait()
             except queue.Empty:
                 break
-            if item is None:
+            if not self._handle_item(item):
                 self.error = (
                     "journalctl stopped – permission denied? Start it with sudo "
                     "or add the user to the systemd-journal group."
                 )
                 return
-            if isinstance(item, tuple):
-                line, account = item
-            else:
-                # Keep compatibility with callers that inject plain log lines.
-                line, account = item, True
-            handle(line.rstrip("\n"), account=account, incremental=account)
         now = time.time()
         if now - self.last_history_save >= 5:
-            try:
-                common.save_state("ollama-history", history)
-            except OSError:
-                pass
+            self._save_history()
             self.last_history_save = now
         if now - self.last_model > 15:
             self.model = model_name()
@@ -1149,13 +1276,20 @@ class OllamaBackend:
         )
 
     def close(self):
+        """Stop readers, drain their output, then save and release the lock."""
+        if self._closed:
+            return
+        self._closed = True
+        self._closing.set()
         try:
-            common.save_state("ollama-history", history)
-        except OSError:
-            pass
-        for process in self.procs:
-            if process.poll() is None:
-                process.terminate()
+            self._stop_readers()
+            self._drain_items()
+            self._save_history()
+        except Exception as error:
+            self.error = f"could not finish Ollama history: {error}"
+        finally:
+            if self.history_lock is not None:
+                self.history_lock.release()
 
     @property
     def failed(self):

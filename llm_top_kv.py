@@ -2,6 +2,7 @@
 import json
 import math
 import os
+import tempfile
 import sys
 from pathlib import Path
 
@@ -57,10 +58,64 @@ def estimate(config, settings, context):
     return total * per_token, "linear_attention" in layers
 
 
-def profile(model, policy=None):
+PREFERENCES = Path.home() / ".config/llm-top/kv.json"
+
+
+def read_preferences():
+    """Read the JSON object without validating unrelated user entries."""
+    try:
+        values = json.loads(PREFERENCES.read_text())
+    except FileNotFoundError:
+        return {}
+    if not isinstance(values, dict):
+        raise ValueError("Invalid KV preferences")
+    return values
+
+
+def write_preferences(values):
+    PREFERENCES.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(mode="w", dir=PREFERENCES.parent,
+                                     delete=False) as stream:
+        tmp = Path(stream.name)
+        try:
+            json.dump(values, stream, indent=2)
+            stream.write("\n")
+            stream.flush()
+            tmp.replace(PREFERENCES)
+        finally:
+            tmp.unlink(missing_ok=True)
+
+
+def preferences():
+    values = read_preferences()
+    for item in values.values():
+        if not isinstance(item, dict) or set(item) != {"context", "parallel"}:
+            raise ValueError("Invalid KV settings")
+        for key, value in item.items():
+            positive(value, key)
+    return values
+
+
+def save_profile(model, context=None, parallel=None):
+    """Validate before replacing the per-user overrides. None restores inheritance."""
+    if context is None and parallel is None:
+        # Resetting one model must also work when another entry is damaged.
+        values = read_preferences()
+        values.pop(model, None)
+    else:
+        values = preferences()
+        length, slots, _ = plan(model, context, parallel)
+        # Store effective values, never null for an omitted setting.
+        values[model] = dict(context=length, parallel=slots)
+    write_preferences(values)
+
+
+def profile(model, policy=None, defaults=False):
     policy = policy or POLICY
     data = yaml.safe_load(policy.read_text())
     override = data["models"].get(model, {})
+    if not defaults:
+        override = {**override, **preferences().get(model, {})}
     settings = {**data["defaults"], **override}
     data_root = Path(os.environ.get(
         "LLM_TOP_VLLM_DATA", "~/vllm")).expanduser()
@@ -75,8 +130,8 @@ def profile(model, policy=None):
     return settings, override, path
 
 
-def plan(model, context=None, parallel=None, policy=None):
-    settings, override, path = profile(model, policy)
+def plan(model, context=None, parallel=None, policy=None, *, defaults=False):
+    settings, override, path = profile(model, policy, defaults)
     raw = json.loads(path.read_text())
     config = raw.get("text_config", raw)
     length = positive(settings["context"] if context is None else context, "context")
@@ -108,6 +163,31 @@ def plan(model, context=None, parallel=None, policy=None):
 
 PLAN_ERRORS = (OSError, ValueError, TypeError, KeyError, AttributeError,
                OverflowError, yaml.YAMLError)
+
+
+def model_memory(model):
+    """Estimate weights + KV for the next load, without reading tensor contents."""
+    try:
+        length, slots, size = plan(model)
+    except PLAN_ERRORS:
+        return None, None, None, None
+    try:
+        folder = profile(model)[2].parent
+        weights = sum(file.stat().st_size for file in folder.glob("*.safetensors"))
+    except PLAN_ERRORS:
+        weights = 0
+    return length, slots, (weights + size) / GIB if weights else None, size / GIB
+
+
+def memory_columns(model):
+    length, slots, total, cache = model_memory(model)
+    if cache is None:
+        return "       Check settings"
+    ram = f"{total:.2f}" if total is not None else "?"
+    return f"{length:>9} {slots:>5} {ram:>10} {cache:>9.2f}"
+
+
+MEMORY_HEADER = f"{'Context':>9} {'Slots':>5} {'RAM~ GiB':>10} {'KV GiB':>9}"
 
 
 def report(models, context=None, parallel=None, machine=False):

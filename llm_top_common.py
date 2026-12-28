@@ -17,9 +17,9 @@ import time
 from collections import deque
 
 
-# Reference prices in EUR per million tokens (input, output).
-# USD list prices are converted using 1 USD = 0.85 EUR. The time-limited
-# Bienenelfe promotion is not included. Mistral 5 Nano uses EUR list prices.
+# Legacy reference prices in EUR per million tokens (input, output).
+# Current T3 overrides are authoritative; this table is the fallback only.
+# USD list prices are converted using 1 USD = 0.85 EUR.
 USD_TO_EUR = 0.85
 _USD_PRICES = {
     "qwen4:35b-a3b": (0.06, 0.36),
@@ -39,13 +39,17 @@ PRICES = {
     key: tuple(value * USD_TO_EUR for value in prices)
     for key, prices in _USD_PRICES.items()
 }
-# Mistral 5 Nano / NemoChonk Nano, official rounded EUR list prices.
-PRICES["nemochonk-nano"] = (0.0892, 0.255)
+# Current T3 override for NemoChonk Nano, converted from USD/M.
+PRICES["nemochonk-nano"] = (
+    0.08925 * USD_TO_EUR,
+    0.255 * USD_TO_EUR,
+)
 CACHED_PRICES = {
-    "nemochonk-nano": 0.0106,
-    "qwen4:35b-a3b": 0.003 * USD_TO_EUR,
+    "nemochonk-nano": 0.010625 * USD_TO_EUR,
+    # Omitted cache-read rates in the current T3 overrides default to input.
+    "qwen4:35b-a3b": 0.06 * USD_TO_EUR,
     "qwen3.8:27b": 0.10 * USD_TO_EUR,
-    "qwen3-coder-next": 0.07 * USD_TO_EUR,
+    "qwen3-coder-next": 0.12 * USD_TO_EUR,
     "inkling-2-mini": 0.015 * USD_TO_EUR,
     "gpt-oss:120b": 0.015 * USD_TO_EUR,
 }
@@ -53,6 +57,7 @@ CACHED_PRICES = {
 # Map served names to the same input, output and cache rates as the base model.
 _PRICE_ALIASES = {
     "qwen4-35b-a3b": "qwen4:35b-a3b",
+    "qwen4-35b-a3b-bf16": "qwen4:35b-a3b",
     "qwen4-satellitedown": "qwen4:35b-a3b",
     "qwen3.8-nvfp4": "qwen3.8:27b",
     "qwen2.5-coder-0.5b": "qwen2.5-coder:0.5b",
@@ -556,6 +561,62 @@ def state_path(name):
     return os.path.join(root, name + ".json")
 
 
+class StateLock:
+    """Serialize a complete read/modify/write transaction for one state file.
+
+    The lock has a stable sidecar path.  Locking the JSON file itself would not
+    work because ``save_state`` replaces that inode with ``os.replace``.
+    """
+
+    def __init__(self, name, blocking=True):
+        self.path = state_path(name) + ".lock"
+        self.blocking = blocking
+        self.handle = None
+
+    @property
+    def acquired(self):
+        return self.handle is not None
+
+    def acquire(self):
+        if self.acquired:
+            return True
+        os.makedirs(os.path.dirname(self.path), mode=0o700, exist_ok=True)
+        handle = open(self.path, "a+")
+        flags = fcntl.LOCK_EX | (0 if self.blocking else fcntl.LOCK_NB)
+        try:
+            fcntl.flock(handle.fileno(), flags)
+        except BlockingIOError:
+            handle.close()
+            return False
+        except Exception:
+            handle.close()
+            raise
+        self.handle = handle
+        return True
+
+    def release(self):
+        handle, self.handle = self.handle, None
+        if handle is None:
+            return
+        try:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        finally:
+            handle.close()
+
+    def __enter__(self):
+        if not self.acquire():
+            raise BlockingIOError(f"State is already locked: {self.path}")
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        self.release()
+
+
+def state_lock(name, blocking=True):
+    """Return an interprocess lock for a state transaction."""
+    return StateLock(name, blocking=blocking)
+
+
 def load_state(name):
     """Read previously saved statistics and ignore corrupt data."""
     try:
@@ -750,13 +811,21 @@ def _cost_amount(usage, available, partial):
     return "≥" + amount if partial else amount
 
 
+def _output_amount(usage, available, partial):
+    """Format generated output tokens without backend or gap calculations."""
+    if not available:
+        return "…"
+    amount = tok(usage["out"])
+    return "≥" + amount if partial else amount
+
+
 def cost_summary(ollama_history=None, vllm_history=None, now=None):
-    """Return a shared EUR line for today, the ISO week, and durable total.
+    """Return shared cost and output-token lines for the summary periods.
 
     Today and week sum only values assignable to individual days from **both**
-    backends. ``total`` retains persisted EUR history across PGX boots. Midnight
+    backends. ``total`` retains persisted history across PGX boots. Midnight
     and measurement gaps are not split or extrapolated; ``≥`` shows a known lower
-    bound.
+    bound. Output tokens use the stored generated-token (``out``) counters.
     """
     now = time.time() if now is None else now
     today = dt.datetime.fromtimestamp(now).date()
@@ -807,10 +876,11 @@ def cost_summary(ollama_history=None, vllm_history=None, now=None):
         return usage, partial
 
     parts = []
+    output_parts = []
     for label, dates, total in (
         ("today", {today}, False),
         ("week", week_dates, False),
-        # Persisted EUR history is durable; only new deltas are added.
+        # Persisted history is durable; only new deltas are added.
         ("total", None, True),
     ):
         usage, partial = values(dates, total)
@@ -819,7 +889,15 @@ def cost_summary(ollama_history=None, vllm_history=None, now=None):
             # subtotal, never a claim of completeness for unobserved periods.
             partial = True
         parts.append(f"{label} {_cost_amount(usage, available, partial)}")
-    return [" · ".join(parts)]
+        output_parts.append(
+            f"{label} {_output_amount(usage, available, partial)}"
+        )
+    # Keep corresponding periods in the same columns in both lines.
+    for index in range(len(parts) - 1):
+        width = max(len(parts[index]), len(output_parts[index]))
+        parts[index] = parts[index].ljust(width)
+        output_parts[index] = output_parts[index].ljust(width)
+    return [" · ".join(parts), " · ".join(output_parts)]
 
 
 def history_summary(ollama_history=None, vllm_history=None, details=False, now=None):

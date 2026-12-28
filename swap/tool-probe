@@ -1,0 +1,23 @@
+#!/usr/bin/env python3
+"""Verify a generated function call without executing a tool."""
+import json
+import sys
+import urllib.request
+
+payload = {
+    "model": sys.argv[1],
+    "messages": [{"role":"user","content":"Call get_status for host pgx. Use the tool now."}],
+    "tools": [{"type":"function","function":{
+        "name":"get_status","description":"Get host status",
+        "parameters":{"type":"object","properties":{"host":{"type":"string"}},"required":["host"]}
+    }}],
+    "tool_choice":"auto", "max_tokens":512, "temperature":0,
+}
+req = urllib.request.Request("http://127.0.0.1:8000/v1/chat/completions",
+    data=json.dumps(payload).encode(),headers={"Content-Type":"application/json"})
+with urllib.request.urlopen(req,timeout=1900) as response:
+    reply=json.load(response)
+call=reply["choices"][0]["message"]["tool_calls"][0]["function"]
+if call["name"]!="get_status" or json.loads(call["arguments"])!={"host":"pgx"}:
+    raise ValueError(call)
+print(reply["model"],"get_status(pgx) OK")

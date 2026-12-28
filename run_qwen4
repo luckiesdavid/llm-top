@@ -25,12 +25,18 @@ if grep -qx vllm <<< "$running"; then
 fi
 if grep -qx nemochonk <<< "$running"; then
   curl -fsS --max-time 5 http://127.0.0.1:8000/metrics |
-    awk '/^vllm:num_requests_(running|waiting)[{ ]/{n++; busy+= $2}
-         END {exit !(n>=2 && busy==0)}' ||
+    awk '
+      /^vllm:num_requests_running[{ ]/{seen_running=1; if ($2 !~ /^[0-9]+([.][0-9]+)?$/) invalid=1; else busy+=$2}
+      /^vllm:num_requests_waiting[{ ]/{seen_waiting=1; if ($2 !~ /^[0-9]+([.][0-9]+)?$/) invalid=1; else busy+=$2}
+      END {exit !(seen_running && seen_waiting && !invalid && busy==0)}' ||
     { echo 'Mistral belegt oder Status unbekannt.'; exit 1; }
+fi
+# Stop Ollama only after the Mistral preflight; no container is changed before
+# this point. The final container stops happen after both idle checks.
+source "$MANAGEMENT_DIR/pause-ollama.sh" 100
+if grep -qx nemochonk <<< "$running"; then
   docker stop nemochonk
 fi
-source "$MANAGEMENT_DIR/pause-ollama.sh" 100
 if docker container inspect vllm >/dev/null 2>&1; then docker rm vllm; fi
 docker run -d --name vllm --gpus all --ipc host --network host \
   -v "$model_dir/model:/model:ro" -v "$model_dir/cache:/root/.cache/vllm" \

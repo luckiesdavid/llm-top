@@ -1,0 +1,2 @@
+#!/bin/bash
+curl -fsS --max-time 1900 http://127.0.0.1:8000/v1/chat/completions -H 'Content-Type: application/json' -d '{"model":"'"$1"'","messages":[{"role":"user","content":"Reply only OK"}],"max_tokens":40,"temperature":0}'

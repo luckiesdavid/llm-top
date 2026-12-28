@@ -13,9 +13,31 @@ if systemctl --user is-active --quiet pgx-swap; then echo "Modellwahl aktiv. Ers
 if [[ ${1:-} == mistral5 ]]; then exec "$MANAGEMENT_DIR/mistral-start.sh"; fi
 exec 9>"$MANAGEMENT_DIR/.wechsel.lock"
 flock -n 9 || { echo "Modellwechsel läuft bereits."; exit 1; }
+ollama_idle(){
+  curl -fsS --max-time 4 http://127.0.0.1:11434/metrics |
+    awk '
+      /^ollama_requests_running[{ ]/{seen_running=1; if ($2 !~ /^[0-9]+([.][0-9]+)?$/) invalid=1; else busy+=$2}
+      /^ollama_requests_waiting[{ ]/{seen_waiting=1; if ($2 !~ /^[0-9]+([.][0-9]+)?$/) invalid=1; else busy+=$2}
+      END{exit !(seen_running && seen_waiting && !invalid && busy==0)}
+    ' || { echo 'Ollama-Anfragen aktiv oder Status unbekannt. Wechsel abgebrochen.'; exit 1; }
+}
+vllm_idle(){
+  curl -fsS --max-time 4 http://127.0.0.1:${1:-8000}/metrics |
+    awk '
+      /^vllm:num_requests_running[{ ]/{seen_running=1; if ($2 !~ /^[0-9]+([.][0-9]+)?$/) invalid=1; else busy+=$2}
+      /^vllm:num_requests_waiting[{ ]/{seen_waiting=1; if ($2 !~ /^[0-9]+([.][0-9]+)?$/) invalid=1; else busy+=$2}
+      END{exit !(seen_running && seen_waiting && !invalid && busy==0)}
+    ' || { echo 'vLLM-Anfragen aktiv oder Status unbekannt. Wechsel abgebrochen.'; exit 1; }
+}
 case "${1:-27b}" in
   ollama)
     running=$(docker ps --format '{{.Names}}')
+    # No container is stopped until both source backends have a known idle
+    # request status. Missing metrics are deliberately fatal.
+    if systemctl is-active --quiet ollama; then ollama_idle; fi
+    for name in nemochonk vllm; do
+      if grep -qx "$name" <<< "$running"; then vllm_idle 8000; fi
+    done
     for name in nemochonk vllm; do
       if grep -qx "$name" <<< "$running"; then docker stop "$name"; fi
     done
@@ -33,12 +55,17 @@ case "${1:-27b}" in
 esac
 source "$MANAGEMENT_DIR/kv-cache.sh"
 pgx_kv_plan "$NAME"
-if docker ps --format '{{.Names}}' | grep -qx nemochonk; then
+if [[ $MEM == 0.5 ]]; then MIN_GIB=64; else MIN_GIB=22; fi
+running=$(docker ps --format '{{.Names}}')
+# Check every running source container before pause-ollama.sh stops Ollama.
+for name in nemochonk vllm; do
+  if grep -qx "$name" <<< "$running"; then vllm_idle 8000; fi
+done
+source "$MANAGEMENT_DIR/pause-ollama.sh" "$MIN_GIB"
+if grep -qx nemochonk <<< "$running"; then
   docker stop nemochonk
 fi
 docker rm -f vllm >/dev/null 2>&1 || true
-if [[ $MEM == 0.5 ]]; then MIN_GIB=64; else MIN_GIB=22; fi
-source "$MANAGEMENT_DIR/pause-ollama.sh" "$MIN_GIB"
 docker run -d --name vllm --gpus all --ipc host --network host \
   -e HF_HUB_OFFLINE=1 \
   -v ~/.cache/huggingface:/root/.cache/huggingface \

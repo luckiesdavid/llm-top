@@ -18,8 +18,20 @@ exec 9>"$MANAGEMENT_DIR/.wechsel.lock"
 flock -n 9 || exit 1
 idle(){
  curl -fsS --max-time 4 http://127.0.0.1:$1/metrics |
- awk '/^vllm:num_requests_(running|waiting)[{ ]/{n++;busy+=$2} END{exit !(n>=2 && busy==0)}' ||
+ awk '
+  /^vllm:num_requests_running[{ ]/{seen_running=1; if ($2 !~ /^[0-9]+([.][0-9]+)?$/) invalid=1; else busy+=$2}
+  /^vllm:num_requests_waiting[{ ]/{seen_waiting=1; if ($2 !~ /^[0-9]+([.][0-9]+)?$/) invalid=1; else busy+=$2}
+  END{exit !(seen_running && seen_waiting && !invalid && busy==0)}
+ ' ||
  { echo 'Anfragen aktiv oder Status unbekannt. Wechsel abgebrochen.'; exit 1; }
+}
+ollama_idle(){
+ curl -fsS --max-time 4 http://127.0.0.1:11434/metrics |
+ awk '
+  /^ollama_requests_running[{ ]/{seen_running=1; if ($2 !~ /^[0-9]+([.][0-9]+)?$/) invalid=1; else busy+=$2}
+  /^ollama_requests_waiting[{ ]/{seen_waiting=1; if ($2 !~ /^[0-9]+([.][0-9]+)?$/) invalid=1; else busy+=$2}
+  END{exit !(seen_running && seen_waiting && !invalid && busy==0)}
+ ' || { echo 'Ollama-Anfragen aktiv oder Status unbekannt. Wechsel abgebrochen.'; exit 1; }
 }
 if [[ $1 == start ]]; then
  next=$(mktemp ./next.XXXXXXXX.yaml)
@@ -46,47 +58,55 @@ if systemctl --user is-active --quiet pgx-swap; then
     python3 -c 'import json,sys; sys.exit(not any(x["model"]==sys.argv[1] and x["state"] in ("starting","ready") for x in json.load(sys.stdin)["running"]))' "$target"; then
    echo "$target ist bereits ausgewählt."; exit 0
  fi
+fi
+# Check every source backend before stopping llama-swap, pausing models,
+# removing containers, or replacing active.yaml. Missing metrics are fatal.
+running=$(docker ps --format '{{.Names}}')
+if (( ! force )); then
+ if systemctl is-active --quiet ollama; then
+  ollama_idle
+ fi
+ if grep -Eq '^(nemochonk|vllm|pgx-qwen)$' <<< "$running"; then
+  if ss -Hltn 'sport = :18000' | grep -q .; then idle 18000; else idle 8000; fi
+ fi
+fi
+if systemctl --user is-active --quiet pgx-swap; then
  if (( force )); then
-   echo 'Erzwungener Wechsel. Laufende und wartende Anfragen werden abgebrochen.'
-   systemctl --user stop --no-block pgx-swap
-   # Unblock the proxy if it waits for an in-flight generation.
-   for name in nemochonk pgx-qwen; do
-     if docker ps --format '{{.Names}}' | grep -qx "$name"; then
-       docker stop -t 5 "$name" || ! docker ps --format '{{.Names}}' | grep -qx "$name"
-     fi
-   done
+  echo 'Erzwungener Wechsel. Laufende und wartende Anfragen werden abgebrochen.'
+  systemctl --user stop --no-block pgx-swap
+  # Unblock the proxy if it waits for an in-flight generation.
+  for name in nemochonk pgx-qwen; do
+   if docker ps --format '{{.Names}}' | grep -qx "$name"; then
+    docker stop -t 5 "$name" || ! docker ps --format '{{.Names}}' | grep -qx "$name"
+   fi
+  done
  else
-   if docker ps --format '{{.Names}}' | grep -Ex 'pgx-qwen|nemochonk'; then idle 18000; fi
-   python3 drain.py
+  python3 drain.py
  fi
  systemctl --user stop pgx-swap
 fi
 running=$(docker ps --format '{{.Names}}')
 for name in nemochonk vllm pgx-qwen; do
  if grep -qx "$name" <<< "$running"; then
-   if (( ! force )); then
-     if ss -Hltn 'sport = :18000' | grep -q .; then idle 18000; else idle 8000; fi
-   fi
-   docker stop "$name"
+  docker stop "$name"
  fi
 done
 if [[ $1 == ollama ]]; then
  sudo systemctl start ollama
  for i in {1..30}; do
-   if curl -fs --max-time 2 http://127.0.0.1:11434/api/tags >/dev/null; then echo 'Ollama bereit'; exit 0; fi
-   sleep 1
+  if curl -fs --max-time 2 http://127.0.0.1:11434/api/tags >/dev/null; then echo 'Ollama bereit'; exit 0; fi
+  sleep 1
  done
  exit 1
 fi
-mv -- "$next" active.yaml
-if systemctl is-active --quiet ollama; then
- if (( ! force )); then echo 'Erst alle Ollama-Anfragen abschließen.'; fi
+if [[ $1 == start ]] && systemctl is-active --quiet ollama; then
  sudo systemctl stop ollama
 fi
+mv -- "$next" active.yaml
 systemctl --user start pgx-swap
 for i in {1..15}; do
  if selected 2>/dev/null; then
-   echo "Nur $target ist freigegeben. Ladezustand mit llm-top prüfen."; exit 0
+  echo "Nur $target ist freigegeben. Ladezustand mit llm-top prüfen."; exit 0
  fi
  sleep 1
 done

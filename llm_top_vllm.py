@@ -1,25 +1,33 @@
 #!/usr/bin/env python3
 """vLLM backend for llm-top.
 
-Values come exclusively from the public Prometheus `/metrics` endpoint. vLLM
-does not provide request or slot IDs there, so the display remains aggregated.
+Metric values come exclusively from the public Prometheus `/metrics` endpoint.
+vLLM does not provide request or slot IDs there, so the display remains
+aggregated. Optional client observations come from llama-swap's `/api/events`.
 """
+import http.client
 import json
 import os
 import re
 import sys
+import textwrap
 import time
 import urllib.request
 from collections import deque
+from dataclasses import dataclass
 
 import llm_top_common as common
+import llm_top_usage as usage_pricing
 from llm_top_common import BOLD, CYN, DIM, GRN, RED, RST, YEL
-from llm_top_common import cached_price_of, control_hint, eur, price_of, short, system_header, tok, token_cost
+from llm_top_common import control_hint, eur, short, system_header
 
 
 DEFAULT_URL = os.environ.get("VLLM_URL", "http://127.0.0.1:8000")
 POLL_INTERVAL = 0.5
 RATE_WINDOW = 3.0
+CLIENT_REFRESH_INTERVAL = 2.0
+EVENT_TIMEOUT = 0.4
+MAX_EVENT_LINES = 200
 W = 63  # compact table width
 
 # Only these metrics are needed for grouping. Histogram buckets and _created
@@ -69,6 +77,97 @@ def parse_metrics(text):
         ))
         samples[(name, labels)] = value
     return samples
+
+
+def _event_snapshot(response):
+    """Read only the first inflight snapshot from an SSE response.
+
+    ``/api/events`` never closes, so reading the complete response would hang.
+    The initial snapshot contains the currently inflight requests. Later upsert
+    events are deliberately ignored; closing the response ends the subscription.
+    """
+    data = []
+    for number, raw in enumerate(response):
+        if number >= MAX_EVENT_LINES:
+            break
+        if isinstance(raw, bytes):
+            line = raw.decode("utf-8", "replace").rstrip("\r\n")
+        else:
+            line = str(raw).rstrip("\r\n")
+        if line:
+            if line.startswith("data:"):
+                data.append(line[5:].lstrip())
+            continue
+        if not data:
+            continue
+        try:
+            event = json.loads("\n".join(data))
+        except (TypeError, ValueError):
+            data = []
+            continue
+        data = []
+        if not isinstance(event, dict) or event.get("type") != "inflight":
+            continue
+        try:
+            payload = json.loads(event.get("data", ""))
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(payload, dict):
+            continue
+        if payload.get("operation") == "snapshot":
+            requests = payload.get("requests", [])
+            return requests if isinstance(requests, list) else None
+    return None
+
+
+def read_event_snapshot(base_url, api_key=None, timeout=EVENT_TIMEOUT):
+    """Return inflight requests, or None if no snapshot arrived in time."""
+    headers = {"Accept": "text/event-stream"}
+    if api_key:
+        headers["Authorization"] = "Bearer " + api_key
+    request = urllib.request.Request(
+        base_url.rstrip("/") + "/api/events", headers=headers
+    )
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        return _event_snapshot(response)
+
+
+def clients_from_requests(requests):
+    """Extract safe, model-level client labels from proxy event requests.
+
+    A client is ``(remote_ip, req_path, user_agent)``. Request headers are not
+    retained because they can contain credentials and session identifiers.
+    """
+    clients = {}
+    seen = set()
+    for request in requests:
+        if not isinstance(request, dict):
+            continue
+        model = request.get("model")
+        ip = request.get("remote_ip")
+        path = request.get("req_path")
+        if not all(
+            isinstance(value, str) and value for value in (model, ip, path)
+        ):
+            continue
+        if not path.startswith("/v1/"):
+            continue
+        path = path.split("?", 1)[0]
+        headers = request.get("req_headers")
+        if not isinstance(headers, dict):
+            headers = {}
+        agent = headers.get("User-Agent") or headers.get("user-agent") or ""
+        if not isinstance(agent, str):
+            agent = str(agent)
+        client = (ip, path, agent)
+        key = (model,) + client
+        if key in seen:
+            continue
+        seen.add(key)
+        clients.setdefault(model, []).append(client)
+    return {
+        model: sorted(values) for model, values in clients.items()
+    }
 
 
 def _group(labels):
@@ -331,9 +430,18 @@ class UsageTracker:
                 cost = None
                 gap = True
             else:
-                cost = common.token_cost(
-                    deltas["prompt"], deltas["generation"],
-                    common.price_of(model), common.cached_price_of(model), cached,
+                # Only a complete, non-negative delta is priced.  The cached
+                # counter is a subset of prompt tokens; cache creation and
+                # reasoning are not exposed by these aggregate metrics and are
+                # therefore left at zero rather than invented.
+                priced = usage_pricing.price_prompt_generation(
+                    model, deltas["prompt"], deltas["generation"], cached,
+                )
+                cost = (
+                    priced["costEur"]
+                    if priced is not None
+                    and priced["costSource"] == "modelPriced"
+                    else None
                 )
             if cost is None:
                 usage["unpriced"] = max(1, int(round(requests)))
@@ -461,40 +569,67 @@ def completed_stats(samples, group):
 
 
 class RateTracker:
-    """Compute rolling counter deltas over roughly three seconds."""
+    """Track only the per-engine counters needed for the live and rolling rates."""
+
+    COUNTERS = ("vllm:generation_tokens_total", "vllm:prompt_tokens_total",
+                "vllm:prompt_tokens_cached_total")
+    MAX_WINDOW = 300
 
     def __init__(self):
-        self.history = deque()
+        self.history = {}
+        self.start = None
 
     def add(self, samples, now):
-        self.history.append((now, samples))
-        while len(self.history) > 2 and now - self.history[0][0] > RATE_WINDOW + 3:
-            self.history.popleft()
+        start = process_start(samples)
+        if start != self.start:
+            self.history.clear()
+            self.start = start
+        current = {}
+        for (name, labels), value in samples.items():
+            if name in self.COUNTERS:
+                key = (name, _group(dict(labels)))
+                current[key] = current.get(key, 0) + value
+        for key in self.history.keys() - current.keys():
+            del self.history[key]
+        for key, value in current.items():
+            history = self.history.setdefault(key, deque())
+            if history and (now < history[-1][0] or value < history[-1][1]):
+                history.clear()
+            if history and history[-1][0] == now:
+                history.pop()
+            history.append((now, value))
+            # Retain one point at or before the left edge for interpolation.
+            while len(history) > 1 and history[1][0] <= now - self.MAX_WINDOW:
+                history.popleft()
 
-    def rate(self, name, group):
-        if len(self.history) < 2:
+    def rate(self, name, group, window=RATE_WINDOW):
+        history = self.history.get((name, group))
+        if not history or len(history) < 2:
             return None
-        now, current = self.history[-1]
-        target = now - RATE_WINDOW
-        old = None
-        for snapshot in self.history:
-            if snapshot[0] <= target:
-                old = snapshot
-            else:
-                break
-        if old is None:
-            old = self.history[0]
-        if old[1] is current:
-            return None
-        dt = now - old[0]
-        if dt < 0.75:
-            return None
-        before = metric_sum(old[1], name, group)
-        after = metric_sum(current, name, group)
-        if before is None or after is None:
-            return None
-        delta = after - before
-        return delta / dt if delta >= 0 else None
+        now, current = history[-1]
+        target = now - window
+        if history[0][0] > target:
+            # Only the live column may use a shorter interval during startup.
+            elapsed = now - history[0][0]
+            if window != RATE_WINDOW or elapsed < 0.75:
+                return None
+            return (current - history[0][1]) / elapsed
+        right_time, right_value = history[-1]
+        for stamp, value in reversed(history):
+            if stamp <= target:
+                # A poll rarely lands exactly on the window boundary.
+                fraction = (target - stamp) / (right_time - stamp)
+                baseline = value + fraction * (right_value - value)
+                return (current - baseline) / window
+            right_time, right_value = stamp, value
+        return None
+
+
+@dataclass(frozen=True)
+class PromptResult:
+    answer: str
+    tokens: int | None
+    finish: str | None
 
 
 class Monitor:
@@ -510,6 +645,13 @@ class Monitor:
         self.error = None
         self.swap_status = ""
         self.upstream = None
+        # With llama-swap, url is the client-facing proxy and upstream is the
+        # engine itself. Keep the two directions separate in the worker list.
+        self.access_url = None
+        # None means that no client snapshot is available; {} means that the
+        # snapshot was read successfully and there are no active clients.
+        self.clients = None
+        self.last_clients = 0.0
         self.last_metadata = 0.0
 
     def fetch(self, path):
@@ -517,6 +659,77 @@ class Monitor:
         request = urllib.request.Request((self.upstream or self.url) + path, headers=headers)
         with urllib.request.urlopen(request, timeout=2) as response:
             return response.read().decode("utf-8", "replace")
+
+    def refresh_clients(self):
+        """Refresh client observations through the client-facing proxy."""
+        self.last_clients = time.monotonic()
+        if not self.access_url:
+            self.clients = None
+            return
+        try:
+            requests = read_event_snapshot(self.url, self.api_key)
+            self.clients = (
+                clients_from_requests(requests) if requests is not None else None
+            )
+        except Exception:
+            # Client observations are optional and must not make the metrics
+            # monitor fail. Never retain stale clients after a failed refresh.
+            self.clients = None
+
+    def test_prompt(self, model, prompt, on_text):
+        payload = {
+            "model": model,
+            "messages": [{"role": "user", "content": prompt}],
+            "stream": True,
+            "stream_options": {"include_usage": True},
+            "max_tokens": 2048,
+            "temperature": 0,
+        }
+        if model == "nemochonk-nano":
+            # The Mistral tokenizer rejects chat_template_kwargs. It supports
+            # reasoning_effort low|high|max, but not switching reasoning off.
+            payload["reasoning_effort"] = "low"
+        else:
+            payload["chat_template_kwargs"] = {"enable_thinking": False}
+        headers = {"Content-Type": "application/json"}
+        if self.api_key:
+            headers["Authorization"] = "Bearer " + self.api_key
+        request = urllib.request.Request(
+            self.url + "/v1/chat/completions",
+            data=json.dumps(payload).encode(), headers=headers,
+        )
+        parts = []
+        tokens = finish = None
+        try:
+            with urllib.request.urlopen(request, timeout=300) as response:
+                for line in response:
+                    if not line.startswith(b"data:"):
+                        continue
+                    event = line[5:].strip()
+                    if event == b"[DONE]":
+                        return PromptResult("".join(parts).strip(), tokens, finish)
+                    if not event:
+                        continue
+                    data = json.loads(event)
+                    if data.get("error"):
+                        raise ValueError("Server reported a streaming error")
+                    usage = data.get("usage") or {}
+                    if isinstance(usage.get("completion_tokens"), int):
+                        tokens = usage["completion_tokens"]
+                    # vLLM sends final usage separately with an empty choices list.
+                    if not data.get("choices"):
+                        continue
+                    choice = data["choices"][0]
+                    finish = choice.get("finish_reason") or finish
+                    chunk = (choice.get("delta") or {}).get("content")
+                    if isinstance(chunk, str) and chunk:
+                        parts.append(chunk)
+                        on_text(chunk)
+        except (AttributeError, TypeError, KeyError) as error:
+            raise ValueError("Invalid chat stream") from error
+        except http.client.HTTPException as error:
+            raise ValueError("Chat stream interrupted") from error
+        raise ValueError("Chat stream ended before completion")
 
     def refresh_metadata(self):
         try:
@@ -544,6 +757,7 @@ class Monitor:
 
     def poll(self):
         self.upstream = None
+        self.access_url = None
         self.swap_status = ""
         if self.url in ("http://127.0.0.1:8000", "http://localhost:8000"):
             try:
@@ -557,6 +771,8 @@ class Monitor:
                 if not name or active.get("state") != "ready":
                     self.models = [name] if name else []
                     self.samples = {}
+                    self.tracker = RateTracker()
+                    self.clients = None
                     self.error = self.load = None
                     self.version = ""
                     self.last_metadata = 0
@@ -564,9 +780,13 @@ class Monitor:
                                         else "llama-swap · ← Menü · Switch to vLLM")
                     return
                 self.upstream = "http://127.0.0.1:18000"
+                self.access_url = self.url
                 if self.models != [name]:
                     self.models = [name]
+                    self.clients = None
                     self.last_metadata = 0
+        if not self.access_url:
+            self.clients = None
         samples = parse_metrics(self.fetch("/metrics"))
         if not samples:
             raise ValueError("no readable Prometheus samples")
@@ -576,6 +796,11 @@ class Monitor:
         self.error = None
         if time.monotonic() - self.last_metadata > 15:
             self.refresh_metadata()
+        if (
+            self.access_url
+            and time.monotonic() - self.last_clients >= CLIENT_REFRESH_INTERVAL
+        ):
+            self.refresh_clients()
 
     def groups(self):
         groups = metric_groups(self.samples)
@@ -588,10 +813,6 @@ class Monitor:
 
 def _count_cell(value):
     return str(int(round(value))) if value is not None else "–"
-
-
-def _token_cell(value):
-    return tok(value) if value is not None else "–"
 
 
 def _percent_cell(value):
@@ -611,8 +832,105 @@ def api_line(monitor):
     return f"vLLM · {status or 'active'} · OpenAI {monitor.url.rstrip('/')}/v1"
 
 
+def worker_access_endpoint(monitor, model):
+    """Return the configured client-facing proxy URL, if known.
+
+    This is a fallback for when the proxy does not expose an event snapshot.
+    It is not presented as an observed client connection.
+    """
+    models = getattr(monitor, "models", [])
+    if not isinstance(models, (list, tuple, set)) or model not in models:
+        return None
+    url = getattr(monitor, "access_url", None)
+    if not isinstance(url, str) or not url:
+        return None
+    return url.rstrip("/") + "/v1"
+
+
+def _clean_client_text(value):
+    """Keep API-provided text on one safe terminal line."""
+    return re.sub(r"[\x00-\x1f\x7f]", " ", str(value)).strip()
+
+
+def client_label(client):
+    """Format an observed client without exposing request headers."""
+    ip, path, agent = client
+    label = " ".join(
+        _clean_client_text(value) for value in (ip, path) if value
+    )
+    if agent:
+        label += " (" + _clean_client_text(agent) + ")"
+    return label
+
+
+def worker_client_labels(monitor, model, groups):
+    """Return observed clients for a worker, or None if they are unknown.
+
+    Proxy events identify a model but not its engine. If a model has several
+    engines, the first label therefore says that the engine is unknown instead
+    of assigning every client to every engine.
+    """
+    clients = getattr(monitor, "clients", None)
+    if not isinstance(clients, dict):
+        return None
+    # An empty dictionary is a successful snapshot with no active clients.
+    values = clients.get(model) or []
+    labels = [client_label(client) for client in values]
+    engines = [engine for item_model, engine in groups if item_model == model]
+    if labels and len(engines) > 1:
+        labels[0] = "model clients (engine unknown): " + labels[0]
+    return labels
+
+
+def _worker_row(prefix, text):
+    """Wrap one worker row within the same width as the Model table."""
+    width = max(1, W - len(prefix))
+    chunks = textwrap.wrap(
+        text,
+        width=width,
+        break_long_words=True,
+        break_on_hyphens=False,
+    ) or [""]
+    return [prefix + chunks[0]] + [
+        " " * len(prefix) + chunk for chunk in chunks[1:]
+    ]
+
+
+def worker_lines(monitor, groups):
+    """List each engine separately with its accessing client."""
+    rows = []
+    if not groups:
+        rows.append("no vLLM workers available")
+    for model, engine in groups:
+        prefix = f"{short(model):<13} "
+        clients = worker_client_labels(monitor, model, groups)
+        if clients is None:
+            proxy = worker_access_endpoint(monitor, model)
+            endpoint = proxy + " (configured proxy)" if proxy else "not exposed"
+            rows.extend(_worker_row(prefix, endpoint))
+        elif not clients:
+            rows.extend(_worker_row(prefix, "no active clients"))
+        else:
+            # Repeat the model column on every client row. This keeps all
+            # model rows directly below one another with the same indentation.
+            for client in clients:
+                rows.extend(_worker_row(prefix, client))
+
+    header = f"{'Worker':<13} Client"
+    note = "Clients: /api/events (model-level)"
+    lines = [
+        f"{BOLD}Workers{RST}",
+        header,
+        "─" * W,
+    ]
+    lines.extend(rows)
+    lines.append(f"{DIM}{note}{RST}")
+    return lines
+
+
 def render(monitor, notice=None, plain=False):
-    models = monitor.models or sorted({group[0] for group in monitor.groups()})
+    groups = monitor.groups()
+    models = monitor.models or sorted({group[0] for group in groups})
     title = ", ".join(models) if models else "vLLM"
     lines = system_header(title)
     lines.insert(1, api_line(monitor))
@@ -639,17 +957,21 @@ def render(monitor, notice=None, plain=False):
     lines.append("")
 
     header = (
-        f"{'Model':<13} {'Eng':<4}{'Run':>3} {'Wait':>4} "
-        f"{'Out t/s':>7} {'Avg t/s':>7} {'Prefill':>8} {'KV':>5} {'Spec':>5}"
+        f"{'Model':<13} {'Run':>3} {'Wait':>4} "
+        f"{'Out t/s':>7} {'Avg 60s':>7} {'Avg 5m':>6} "
+        f"{'Prefill':>7} {'KV':>4} {'Spec':>4}"
     )
     lines.append(f"{BOLD}{header}{RST}")
     lines.append("─" * W)
     rows = []
-    for model, engine in monitor.groups():
+    for model, engine in groups:
         group = (model, engine)
         running = metric_sum(monitor.samples, "vllm:num_requests_running", group)
         waiting = metric_sum(monitor.samples, "vllm:num_requests_waiting", group)
-        live_output = monitor.tracker.rate("vllm:generation_tokens_total", group)
+        output_counter = "vllm:generation_tokens_total"
+        live_output = monitor.tracker.rate(output_counter, group)
+        avg_60s = monitor.tracker.rate(output_counter, group, 60)
+        avg_5m = monitor.tracker.rate(output_counter, group, 300)
         live_prefill = monitor.tracker.rate("vllm:prompt_tokens_total", group)
         stats = completed_stats(monitor.samples, group)
         kv = metric_sum(monitor.samples, "vllm:kv_cache_usage_perc", group)
@@ -665,16 +987,20 @@ def render(monitor, notice=None, plain=False):
         rows.append(row)
         color = GRN if number(running) > 0 else YEL if number(waiting) > 0 else ""
         text = (
-            f"{short(model):<13} {engine:<4}{_count_cell(running):>3} "
+            f"{short(model):<13} {_count_cell(running):>3} "
             f"{_count_cell(waiting):>4} {_rate_cell(live_output, True):>7} "
-            f"{_rate_cell(stats['output_rate']):>7} {_rate_cell(live_prefill, True):>8} "
-            f"{_percent_cell(kv):>5} {_percent_cell(stats['spec']):>5}"
+            f"{_rate_cell(avg_60s, True):>7} {_rate_cell(avg_5m, True):>6} "
+            f"{_rate_cell(live_prefill, True):>7} "
+            f"{_percent_cell(kv):>4} {_percent_cell(stats['spec']):>4}"
         )
         lines.append(color + text + RST)
     if not rows:
         lines.append("no vLLM metrics available")
     lines.append("─" * W)
     lines.append("no request/slot IDs in /metrics")
+    lines.append("")
+    lines.extend(worker_lines(monitor, groups))
+    lines.append("")
 
     # The hourly rate remains a snapshot from two metric samples.
     cached_metric_present = metric_sum(
@@ -683,55 +1009,31 @@ def render(monitor, notice=None, plain=False):
     live_priced = False
     for row in rows:
         group = (row["model"], row["engine"])
-        prices = price_of(row["model"])
-        cached_price = cached_price_of(row["model"])
         live_cached = None
         if cached_metric_present:
             live_cached = monitor.tracker.rate(
                 "vllm:prompt_tokens_cached_total", group)
-        elif prices is not None:
-            # Older vLLM versions lack the cache metric; in that case, use the
-            # normal input price for all prompt tokens.
+        elif usage_pricing.rates_for_model(row["model"]) is not None:
+            # Without a cache metric, all prompt tokens are uncached input.
             live_cached = 0.0
         if (
-            prices is not None
-            and row["live_prefill"] is not None
+            row["live_prefill"] is not None
             and row["live_output"] is not None
             and (live_cached is not None or not cached_metric_present)
         ):
-            live_cost = token_cost(
-                row["live_prefill"], row["live_output"], prices,
-                cached_price, live_cached or 0,
+            priced = usage_pricing.price_prompt_generation(
+                row["model"], row["live_prefill"], row["live_output"],
+                live_cached or 0,
             )
-            if live_cost is not None:
-                api_hour += live_cost * 3600
+            if (
+                priced is not None
+                and priced["costSource"] == "modelPriced"
+            ):
+                api_hour += priced["costEur"] * 3600
                 live_priced = True
 
     api_text = eur(api_hour) + "/h" if live_priced else "–"
     lines.append(f"API cost now {CYN}{api_text:>9}{RST}")
-    lines.append("")
-
-    lines.append(f"{BOLD}Completed requests (aggregated since vLLM started){RST}")
-    completed_header = (
-        f"{'Model':<13} {'Eng':<3}{'Req.':>5} {'Prompt':>8}"
-        f"{'Out avg':>8}{'PP/s':>8}{'Out t/s':>8}{'Spec':>8}"
-    )
-    lines.append(f"{BOLD}{completed_header}{RST}")
-    lines.append("─" * W)
-    for row in rows:
-        stats = row["stats"]
-        text = (
-            f"{short(row['model']):<13} {row['engine']:<3}{_count_cell(stats['count']):>6}"
-            f"{_token_cell(stats['prompt_avg']):>8}{_token_cell(stats['generation_avg']):>8}"
-            f"{_rate_cell(stats['prefill_rate']):>8}{_rate_cell(stats['output_rate']):>8}"
-            f"{_percent_cell(stats['spec']):>8}"
-        )
-        lines.append(text)
-    if not rows:
-        lines.append("–")
-    lines.append("PP/s = Prefill tokens / Prefill time;")
-    lines.append("Out t/s = harmonic mean of request values.")
-
     lines.append("")
     # Subtle footer at the bottom: switching and quitting.
     lines.append("")

@@ -1,10 +1,14 @@
 import copy
+import datetime as dt
 import importlib.util
 import io
 import json
+import os
 import pathlib
+import subprocess
 import sys
 import tempfile
+import textwrap
 import time
 import unittest
 from collections import deque
@@ -16,6 +20,7 @@ sys.path.insert(0, str(ROOT))
 
 import llm_top_common as common
 import llm_top_ollama as ollama
+import llm_top_usage as usage_pricing
 import llm_top_vllm as vllm
 
 
@@ -56,12 +61,12 @@ class CommonTests(unittest.TestCase):
     def test_model_names_and_prices_are_shared(self):
         self.assertEqual(common.short("hf.co/Org/Name-GGUF:Q4_K_M"), "Name")
         self.assertEqual(common.price_of("mistral-small-4-oc"), (0.1275, 0.51))
-        self.assertEqual(common.price_of("nemochonk-nano"), (0.0892, 0.255))
-        self.assertEqual(common.cached_price_of("nemochonk-nano"), 0.0106)
+        self.assertEqual(common.price_of("nemochonk-nano"), (0.0758625, 0.21675))
+        self.assertAlmostEqual(common.cached_price_of("nemochonk-nano"), 0.00903125)
         registry = "registry.ollama.ai/library/nemochonk-nano:latest"
         self.assertEqual(common.base_name(registry), "nemochonk-nano:latest")
-        self.assertEqual(common.price_of(registry), (0.0892, 0.255))
-        self.assertEqual(common.cached_price_of(registry), 0.0106)
+        self.assertEqual(common.price_of(registry), (0.0758625, 0.21675))
+        self.assertAlmostEqual(common.cached_price_of(registry), 0.00903125)
         self.assertEqual(
             common.price_of("registry.ollama.ai/namespace/mistral-small-4-oc:latest"),
             (0.1275, 0.51),
@@ -72,11 +77,11 @@ class CommonTests(unittest.TestCase):
 
     def test_vllm_prices_include_cached_tokens(self):
         for name, base, cached_usd in (
-            ("qwen4-35b-a3b", "qwen4:35b-a3b", 0.003),
-            ("qwen4-satellitedown", "qwen4:35b-a3b", 0.003),
-            ("gb10/Qwen4-Satellitedown:latest", "qwen4:35b-a3b", 0.003),
+            ("qwen4-35b-a3b", "qwen4:35b-a3b", 0.06),
+            ("qwen4-satellitedown", "qwen4:35b-a3b", 0.06),
+            ("gb10/Qwen4-Satellitedown:latest", "qwen4:35b-a3b", 0.06),
             ("gb10/qwen3.8-nvfp4", "qwen3.8:27b", 0.10),
-            ("qwen3-coder-next", "qwen3-coder-next", 0.07),
+            ("qwen3-coder-next", "qwen3-coder-next", 0.12),
         ):
             with self.subTest(name=name):
                 prices = common.price_of(name)
@@ -112,40 +117,41 @@ class CommonTests(unittest.TestCase):
         self.assertEqual(output.getvalue(), "Error\nok\n")
 
     def test_token_cost_separates_cached_input(self):
-        prices = (0.0892, 0.255)
+        prices = (0.0758625, 0.21675)
         # 1M normal input, 1M cached input, and 1M output.
         self.assertAlmostEqual(
-            common.token_cost(2000000, 1000000, prices, 0.0106, 1000000),
-            0.0892 + 0.0106 + 0.255,
+            common.token_cost(2000000, 1000000, prices, 0.00903125, 1000000),
+            0.0758625 + 0.00903125 + 0.21675,
         )
         self.assertIsNone(common.token_cost(2000000, 1000000, prices, None, 1))
-        self.assertIsNone(common.token_cost(2000000, 1000000, None, 0.0106, 0))
+        self.assertIsNone(common.token_cost(2000000, 1000000, None, 0.00903125, 0))
 
     def test_cost_summary_combines_backends_and_iso_week(self):
         # Wednesday, 2026-12-23: Monday through Sunday is the ISO week.
         now = time.mktime((2026, 12, 23, 12, 0, 0, 0, 0, -1))
         ollama_history = {
-            "total": {"eur": 0.121},
+            "total": {"eur": 0.121, "out": 1000},
             "days": {
-                "2026-12-20": {"eur": 0.100},  # previous week
-                "2026-12-21": {"eur": 0.010},
-                "2026-12-23": {"eur": 0.001},
-                "2026-12-28": {"eur": 0.010},  # next week
+                "2026-12-20": {"eur": 0.100, "out": 100},  # previous week
+                "2026-12-21": {"eur": 0.010, "out": 20},
+                "2026-12-23": {"eur": 0.001, "out": 1},
+                "2026-12-28": {"eur": 0.010, "out": 10},  # next week
             },
         }
         vllm_history = {
-            "total": {"eur": 0.242},
+            "total": {"eur": 0.242, "out": 2000},
             "days": {
-                "2026-12-20": {"eur": 0.200},
-                "2026-12-21": {"eur": 0.020},
-                "2026-12-23": {"eur": 0.002},
-                "2026-12-28": {"eur": 0.020},
+                "2026-12-20": {"eur": 0.200, "out": 200},
+                "2026-12-21": {"eur": 0.020, "out": 20},
+                "2026-12-23": {"eur": 0.002, "out": 2},
+                "2026-12-28": {"eur": 0.020, "out": 20},
             },
             "coverage": {"snapshots": 2},
         }
         lines = common.cost_summary(ollama_history, vllm_history, now=now)
         self.assertEqual(lines, [
-            "today 0.0030€ · week 0.0330€ · total ≥0.3630€"
+            "today 0.0030€ · week 0.0330€ · total ≥0.3630€",
+            "today 3       · week 43      · total ≥3k",
         ])
         self.assertNotIn("O ", lines[0])
         self.assertNotIn("gap", lines[0])
@@ -160,14 +166,14 @@ class CommonTests(unittest.TestCase):
             "coverage": {"snapshots": 2},
         }
         lines = common.cost_summary(ollama_history, vllm_history, now=now)
-        self.assertEqual(len(lines), 1)
+        self.assertEqual(len(lines), 2)
         self.assertTrue(lines[0].startswith("today ≥0.0030€"))
         self.assertNotIn("gap", lines[0])
 
         missing_vllm = common.cost_summary(
             ollama_history, vllm._new_history(), now=now
         )
-        self.assertEqual(len(missing_vllm), 1)
+        self.assertEqual(len(missing_vllm), 2)
         self.assertTrue(missing_vllm[0].startswith("today ≥0.0010€"))
         self.assertNotIn("O ", missing_vllm[0])
 
@@ -186,7 +192,8 @@ class CommonTests(unittest.TestCase):
         }
         lines = common.cost_summary(ollama_history, vllm_history, now=now)
         self.assertEqual(lines, [
-            "today ≥0.0030€ · week ≥0.0030€ · total ≥0.0030€"
+            "today ≥0.0030€ · week ≥0.0030€ · total ≥0.0030€",
+            "today ≥0       · week ≥0       · total ≥0",
         ])
         self.assertNotIn("gap", lines[0])
 
@@ -387,6 +394,49 @@ class VllmMetricTests(unittest.TestCase):
                 metric("vllm:generation_tokens_total", value)), now)
         self.assertAlmostEqual(tracker.rate("vllm:generation_tokens_total", ("m", "0")), 20)
 
+    def test_output_windows_interpolate_and_include_idle_time(self):
+        tracker = vllm.RateTracker()
+        name, group = "vllm:generation_tokens_total", ("m", "0")
+        def add(stamp, counter):
+            tracker.add(vllm.parse_metrics(metric(name, counter)), stamp)
+        add(0, 100)
+        add(59, 690)
+        self.assertIsNone(tracker.rate(name, group, 60))
+        add(60, 700)
+        self.assertEqual(tracker.rate(name, group, 60), 10)
+        add(239, 700)
+        self.assertEqual(tracker.rate(name, group, 60), 0)
+        add(241, 740)
+        self.assertIsNone(tracker.rate(name, group, 300))
+        add(297, 1740)
+        add(300, 1800)
+        self.assertEqual(tracker.rate(name, group), 20)
+        self.assertEqual(tracker.rate(name, group, 60), 18)
+        self.assertAlmostEqual(tracker.rate(name, group, 300), 1700 / 300)
+        add(301, 1810)
+        self.assertAlmostEqual(tracker.rate(name, group, 300), 1700 / 300)
+        add(601, 1810)
+        self.assertEqual(tracker.rate(name, group, 300), 0)
+        self.assertEqual(len(tracker.history[name, group]), 2)
+
+    def test_windows_reset_on_restart_missing_model_and_counter_drop(self):
+        tracker = vllm.RateTracker()
+        name, group = "vllm:generation_tokens_total", ("m", "0")
+        def add(stamp, count, model="m", start=1):
+            tracker.add(vllm.parse_metrics(metric(name, count, model)
+                        + f"process_start_time_seconds {start}\n"), stamp)
+        add(0, 1)
+        add(60, 61)
+        add(61, 2)
+        add(62, 200)
+        self.assertIsNone(tracker.rate(name, group, 60))
+        add(121, 300)
+        add(122, 400, start=2)
+        self.assertIsNone(tracker.rate(name, group, 60))
+        add(123, 50, model="other", start=2)
+        add(184, 500, start=2)
+        self.assertIsNone(tracker.rate(name, group, 60))
+
     def test_counter_reset_does_not_create_negative_rate(self):
         tracker = vllm.RateTracker()
         tracker.add(vllm.parse_metrics(metric("vllm:generation_tokens_total", 100)), 0)
@@ -398,6 +448,180 @@ class VllmMetricTests(unittest.TestCase):
         tracker.add({}, 0)
         tracker.add(vllm.parse_metrics(metric("vllm:generation_tokens_total", 10)), 1)
         self.assertIsNone(tracker.rate("vllm:prompt_tokens_total", ("m", "0")))
+
+
+class UsagePricingTests(unittest.TestCase):
+    def test_current_overrides_and_cache_defaults(self):
+        nemo = usage_pricing.rates_for_model("nemochonk-nano")
+        self.assertEqual(nemo["source"], "current override")
+        self.assertAlmostEqual(nemo["input"] * 1000000, 0.08925)
+        self.assertAlmostEqual(nemo["cacheRead"] * 1000000, 0.010625)
+        self.assertAlmostEqual(nemo["output"] * 1000000, 0.255)
+
+        qwen = usage_pricing.rates_for_model("qwen4-35b-a3b")
+        self.assertEqual(qwen["source"], "current override")
+        for key in ("cacheRead", "cacheWrite", "cacheWrite1h"):
+            self.assertEqual(qwen[key], qwen["input"])
+        self.assertAlmostEqual(qwen["output"] * 1000000, 0.36)
+
+    def test_aliases_resolve_latest_without_hiding_cycles(self):
+        expected = "qwen3-coder-next:latest"
+        self.assertEqual(usage_pricing.resolve_model("qwen3-coder-next"), expected)
+        self.assertEqual(usage_pricing.resolve_model(expected), expected)
+        self.assertEqual(
+            usage_pricing.resolve_model("gb10/qwen3-coder-next"), expected
+        )
+        self.assertEqual(
+            usage_pricing.resolve_model("gb10/qwen4-satellitedown:latest"),
+            "qwen4:35b-a3b",
+        )
+        self.assertIsNone(usage_pricing.resolve_model("a", {"a": "b", "b": "a"}))
+        self.assertIsNone(usage_pricing.resolve_model("a", {"a": "a"}))
+        self.assertAlmostEqual(
+            usage_pricing.rates_for_model("qwen3-coder-next")["input"],
+            0.12 / 1000000,
+        )
+
+    def test_category_costs_and_reasoning_subset(self):
+        totals = {
+            "uncachedInputTokens": 1000000,
+            "cachedInputTokens": 2000000,
+            "cacheCreationTokens": 3000000,
+            "outputTokens": 4000000,
+            "reasoningTokens": 1000000,
+        }
+        rates = {
+            "input": 0.000001,
+            "cacheRead": 0.0000001,
+            "cacheWrite": 0.0000002,
+            "cacheWrite1h": 0.0000003,
+            "output": 0.000002,
+        }
+        category = usage_pricing.cost_by_category(
+            totals, rates, cache_creation_1h=1000000
+        )
+        self.assertAlmostEqual(category["input"], 1.0)
+        self.assertAlmostEqual(category["cacheRead"], 0.2)
+        self.assertAlmostEqual(category["cacheWrite"], 0.7)
+        self.assertAlmostEqual(category["output"], 8.0)
+        # Reasoning is already included in outputTokens, never another category.
+        without_reasoning = dict(totals, reasoningTokens=0)
+        self.assertEqual(
+            category,
+            usage_pricing.cost_by_category(
+                without_reasoning, rates, cache_creation_1h=1000000
+            ),
+        )
+        # The one-hour count is clamped to the available creation count.
+        clamped = usage_pricing.cost_by_category(
+            totals, rates, cache_creation_1h=9000000
+        )
+        self.assertAlmostEqual(clamped["cacheWrite"], 0.9)
+        self.assertIsNone(usage_pricing.normalize_totals(
+            dict(totals, reasoningTokens=5000000)
+        ))
+
+    def test_prompt_generation_conversion_and_category_sum(self):
+        result = usage_pricing.price_prompt_generation(
+            "nemochonk-nano", 2000000, 500000, 200000
+        )
+        expected_usd = (
+            1800000 * 0.08925 + 200000 * 0.010625 + 500000 * 0.255
+        ) / 1000000
+        self.assertEqual(result["costSource"], "modelPriced")
+        self.assertAlmostEqual(result["costUsd"], expected_usd)
+        self.assertAlmostEqual(result["costEur"], expected_usd * 0.85)
+        self.assertAlmostEqual(sum(result["categoryCostUsd"].values()), expected_usd)
+        for key, value in result["categoryCostUsd"].items():
+            self.assertAlmostEqual(
+                result["categoryCostEur"][key], value * 0.85
+            )
+
+    def test_legacy_reference_is_a_complete_fallback(self):
+        rates = usage_pricing.rates_for_model("mistral-small-4-oc")
+        self.assertEqual(rates["source"], "legacy reference")
+        self.assertAlmostEqual(rates["input"] * 1000000, 0.15)
+        self.assertAlmostEqual(rates["output"] * 1000000, 0.60)
+        result = usage_pricing.price_prompt_generation(
+            "mistral-small-4-oc", 1000000, 1000000
+        )
+        # The old EUR reference gives 0.1275 + 0.51 EUR per million tokens.
+        self.assertAlmostEqual(result["costEur"], 0.6375)
+
+    def test_unpriced_and_provider_reported_records(self):
+        record = {
+            "model": "not-priced",
+            "totals": {
+                "uncachedInputTokens": 10,
+                "cachedInputTokens": 20,
+                "cacheCreationTokens": 30,
+                "outputTokens": 40,
+                "reasoningTokens": 5,
+            },
+        }
+        result = usage_pricing.price_record(record)
+        self.assertEqual(result["costSource"], "unpriced")
+        self.assertEqual(result["costUsd"], 0)
+        self.assertEqual(result["costEur"], 0)
+        self.assertEqual(result["unpricedTokens"], 100)
+
+        reported = usage_pricing.price_record(
+            dict(record, reportedCostUsd=12.5)
+        )
+        self.assertEqual(reported["costSource"], "providerReported")
+        self.assertEqual(reported["costUsd"], 12.5)
+        self.assertAlmostEqual(reported["costEur"], 10.625)
+        self.assertIsNone(reported["categoryCostUsd"])
+
+    def test_model_filters_and_canonicalization(self):
+        record = {"model": "qwen4-35b-a3b", "provider": "ollama"}
+        selector = {"model": "qwen4-35b-a3b", "provider": "ollama"}
+        self.assertTrue(usage_pricing.keeps_usage_record(
+            {"include": [selector]}, record
+        ))
+        self.assertFalse(usage_pricing.keeps_usage_record(
+            {"include": [dict(selector, provider="other")]}, record
+        ))
+        self.assertFalse(usage_pricing.keeps_usage_record(
+            {"exclude": [selector]}, record
+        ))
+        self.assertFalse(usage_pricing.keeps_usage_record(
+            {"include": []}, record
+        ))
+        self.assertEqual(
+            usage_pricing.canonical_model_filter(
+                {"include": [selector, selector], "exclude": []}
+            ),
+            {"include": [selector]},
+        )
+
+    def test_cet_days_and_half_open_exact_windows(self):
+        def timestamp_ms(day, hour, minute=0):
+            return dt.datetime(
+                2026, 12, day, hour, minute, tzinfo=dt.timezone.utc
+            ).timestamp() * 1000
+
+        before_cet_day = timestamp_ms(21, 22, 30)  # 23:30 CET on Dec 21
+        in_cet_day = timestamp_ms(21, 23, 30)      # 00:30 CET on Dec 22
+        after_cet_day = timestamp_ms(22, 23, 30)   # 00:30 CET on Dec 23
+        self.assertEqual(
+            usage_pricing.day_for_timestamp(in_cet_day), "2026-12-22"
+        )
+        in_day = usage_pricing.usage_timestamp_filter(
+            since_day="2026-12-22", until_day="2026-12-22"
+        )
+        self.assertFalse(in_day(before_cet_day))
+        self.assertTrue(in_day(in_cet_day))
+        self.assertFalse(in_day(after_cet_day))
+
+        exact = usage_pricing.usage_timestamp_filter(
+            since_time_ms=1000, until_time_ms=2000
+        )
+        self.assertFalse(exact(999))
+        self.assertTrue(exact(1000))
+        self.assertTrue(exact(1999))
+        self.assertFalse(exact(2000))
+        self.assertFalse(exact(True))
 
 
 class OllamaTests(unittest.TestCase):
@@ -486,6 +710,19 @@ class OllamaStatisticsTests(unittest.TestCase):
         self.assertEqual(usage["unknown"], 0)
         self.assertEqual(usage["unpriced"], 1)
         self.assertIsNone(cost)
+
+    def test_complete_nemo_request_uses_current_override(self):
+        usage, cost = ollama.request_usage({
+            "model": "nemochonk-nano:latest",
+            "prompt": 1000000,
+            "gen": (500000, 10.0, 20.0),
+        })
+        self.assertEqual(set(usage), set(common.USAGE_KEYS))
+        self.assertEqual(usage["incomplete"], 0)
+        self.assertEqual(usage["unpriced"], 0)
+        # USD/M 0.08925 input and 0.255 output, converted to EUR.
+        self.assertAlmostEqual(cost, 0.1842375)
+        self.assertAlmostEqual(usage["eur"], cost)
 
     def test_complete_and_duplicate_journal_requests_are_counted_once(self):
         ts = time.time() - 10
@@ -690,6 +927,46 @@ class OllamaStatisticsTests(unittest.TestCase):
             self.assertEqual(ollama.history["total"]["in"], 2000)
             self.assertEqual(ollama.history["total"]["incomplete"], 1)
             self.assertEqual(ollama.pending, {})
+
+    def test_live_close_drains_and_saves_before_releasing_lock(self):
+        backend = ollama.OllamaBackend()
+        lock = mock.Mock()
+        lock.acquired = True
+        events = []
+
+        def release():
+            events.append("release")
+            lock.acquired = False
+
+        lock.release.side_effect = release
+        backend.history_lock = lock
+        for line in self.request_lines(time.time() - 100):
+            backend.lines.put((line, True))
+        original_drain = backend._drain_items
+
+        def stop_readers():
+            events.append("stop")
+
+        def drain_items():
+            events.append("drain")
+            original_drain()
+
+        def save_state(name, value):
+            self.assertEqual(name, "ollama-history")
+            events.append(("save", value["total"]["n"], lock.acquired))
+
+        backend._stop_readers = stop_readers
+        backend._drain_items = drain_items
+        with mock.patch.object(
+            ollama, "model_of", return_value="mistral-small-4-oc"
+        ), mock.patch.object(common, "save_state", side_effect=save_state):
+            backend.close()
+
+        self.assertEqual(
+            events, ["stop", "drain", ("save", 1, True), "release"]
+        )
+        self.assertFalse(lock.acquired)
+        self.assertEqual(ollama.history["total"]["n"], 1)
 
     def test_late_non_stop_and_stop_lines_do_not_reopen_request(self):
         ts = time.time() - 100
@@ -1016,6 +1293,78 @@ class DurableHistoryTests(unittest.TestCase):
         self.assertEqual(second["models"], first["models"])
         self.assertEqual(second["days"], first["days"])
 
+    def test_history_children_serialize_reload_modify_save(self):
+        """Two children cannot overwrite each other's newly saved request."""
+        with tempfile.TemporaryDirectory(dir="/tmp/opencode") as directory:
+            root = pathlib.Path(directory)
+            state_dir = root / "state"
+            state_dir.mkdir()
+            initial = ollama._new_history()
+            (state_dir / "ollama-history.json").write_text(
+                json.dumps(initial), encoding="utf-8"
+            )
+            wrapper = root / "child.py"
+            wrapper.write_text(textwrap.dedent(f"""
+                import glob
+                import os
+                import sys
+                import time
+
+                sys.path.insert(0, {str(ROOT)!r})
+                import llm_top_common as common
+                import llm_top_ollama as ollama
+
+                def collect_history():
+                    # Simulate a request update from a freshly loaded snapshot.
+                    # The arrival markers make an unlocked pair overlap while
+                    # the locked pair must perform the second reload afterwards.
+                    state = common.load_current_state("ollama-history")
+                    state["total"]["n"] += 1
+                    marker = os.path.join(
+                        os.environ["LLM_TOP_TEST_DIR"], sys.argv[1]
+                    )
+                    with open(marker, "w"):
+                        pass
+                    deadline = time.monotonic() + 1
+                    while time.monotonic() < deadline:
+                        arrivals = glob.glob(os.path.join(
+                            os.environ["LLM_TOP_TEST_DIR"], "ready-*"
+                        ))
+                        if len(arrivals) >= 2:
+                            break
+                        time.sleep(0.01)
+                    return state
+
+                ollama.collect_history = collect_history
+                sys.exit(ollama._history_main())
+            """).lstrip(), encoding="utf-8")
+            env = os.environ.copy()
+            env.update(
+                LLM_TOP_STATE_DIR=str(state_dir),
+                LLM_TOP_TEST_DIR=str(root),
+            )
+            processes = [
+                subprocess.Popen(
+                    [sys.executable, str(wrapper), f"ready-{index}"],
+                    env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    text=True,
+                )
+                for index in range(2)
+            ]
+            try:
+                for process in processes:
+                    output, error = process.communicate(timeout=10)
+                    self.assertEqual(process.returncode, 0, output + error)
+            finally:
+                for process in processes:
+                    if process.poll() is None:
+                        process.kill()
+                    process.wait()
+            saved = json.loads(
+                (state_dir / "ollama-history.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(saved["total"]["n"], 2)
+
     def test_missing_journal_position_does_not_invent_history(self):
         ts = time.time() - 100
         saved = ollama._new_history()
@@ -1146,6 +1495,36 @@ class RendererTests(unittest.TestCase):
         self.assertTrue(headers)
         self.assertEqual({len(line) for line in headers}, {63})
 
+    def test_ollama_live_hourly_uses_current_rate_without_repricing(self):
+        o_history, v_history = self.histories()
+        before_o = copy.deepcopy(o_history)
+        before_v = copy.deepcopy(v_history)
+        now = time.time()
+        runners = [{"name": "nemochonk-nano", "port": 11434, "np": 1}]
+        slots = {
+            ("nemochonk-nano", 0): {
+                "state": "gen", "ts": now, "tg3": 100.0,
+                "tg": 90.0, "n_gen": 1000,
+            }
+        }
+        with mock.patch.object(ollama, "runners", runners), \
+                mock.patch.object(ollama, "slots", slots), \
+                mock.patch.object(ollama, "done", []), \
+                mock.patch.object(common, "system_header", return_value=[]), \
+                mock.patch.object(common, "write_frame") as write:
+            ollama.render(
+                "test", ollama_history=o_history, vllm_history=v_history
+            )
+        text = "\n".join(
+            common.ANSI_ESCAPE.sub("", line)
+            for line in write.call_args.args[0]
+        )
+        self.assertIn("API cost now", text)
+        # 100 output tokens/s × 0.21675 EUR/M × 3600 = 0.07803 EUR/h.
+        self.assertIn("0.0780€/h", text)
+        self.assertEqual(o_history, before_o)
+        self.assertEqual(v_history, before_v)
+
     def test_vllm_renderer_uses_fresh_ollama_history_once(self):
         o_history, v_history = self.histories()
         stale = copy.deepcopy(o_history)
@@ -1167,14 +1546,71 @@ class RendererTests(unittest.TestCase):
         self.assertNotIn("9.0000€", text)
         self.assertNotIn("Ollama models:", text)
         self.assertNotIn("{RST}", text)
-        self.assertIn("Req.   Prompt", text)
-        self.assertNotIn("Req.Prompt", text)
+        self.assertNotIn("Completed requests", text)
+        self.assertNotIn("harmonic mean", text)
+        self.assertNotIn("Eng", text)
+        self.assertIn("Model         Run Wait Out t/s Avg 60s Avg 5m", text)
         headers = [
             line for line in text.splitlines() if line.startswith("Model")
         ]
         self.assertTrue(headers)
         self.assertEqual({len(line) for line in headers}, {63})
         collector.start.assert_called_once_with()
+
+    def test_vllm_renderer_shows_three_distinct_output_windows(self):
+        monitor = self.vllm_monitor(vllm._new_history())
+        monitor.groups.return_value = [("m", "0")]
+        for stamp, value in [(0, 0), (240, 2400), (297, 2970), (300, 3600)]:
+            monitor.samples = vllm.parse_metrics(
+                metric("vllm:generation_tokens_total", value))
+            monitor.tracker.add(monitor.samples, stamp)
+        collector = mock.Mock(error=None)
+        collector.current.return_value = {}
+        with mock.patch.object(vllm, "system_header", return_value=[]), \
+                mock.patch.object(ollama, "history_collector", return_value=collector), \
+                mock.patch.object(common, "write_frame") as write:
+            vllm.render(monitor)
+        lines = [common.ANSI_ESCAPE.sub("", line) for line in write.call_args.args[0]]
+        row = next(line for line in lines if line.startswith("m "))
+        self.assertEqual(row.split()[3:6], ["210.0", "20.0", "12.0"])
+        self.assertEqual(len(row), 63)
+
+    def test_vllm_live_hourly_uses_current_rates_without_repricing(self):
+        o_history, v_history = self.histories()
+        monitor = self.vllm_monitor(v_history)
+        monitor.models = ["nemochonk-nano"]
+        monitor.groups.return_value = [("nemochonk-nano", "0")]
+
+        def samples(prompt, cached, generation):
+            text = "process_start_time_seconds 100\n"
+            for name, value in (
+                ("vllm:prompt_tokens_total", prompt),
+                ("vllm:prompt_tokens_cached_total", cached),
+                ("vllm:generation_tokens_total", generation),
+            ):
+                text += metric(name, value, model="nemochonk-nano")
+            return vllm.parse_metrics(text)
+
+        monitor.tracker.add(samples(0, 0, 0), 0)
+        monitor.samples = samples(400, 80, 200)
+        monitor.tracker.add(monitor.samples, 4)
+        collector = mock.Mock(error=None)
+        collector.current.return_value = o_history
+        before_o = copy.deepcopy(o_history)
+        before_v = copy.deepcopy(monitor.usage.history())
+        with mock.patch.object(vllm, "system_header", return_value=[]), \
+                mock.patch.object(ollama, "history_collector", return_value=collector), \
+                mock.patch.object(common, "write_frame") as write:
+            vllm.render(monitor)
+        text = "\n".join(
+            common.ANSI_ESCAPE.sub("", line)
+            for line in write.call_args.args[0]
+        )
+        self.assertIn("API cost now", text)
+        # Live rates are 100 prompt, 20 cached, and 50 output tokens/s.
+        self.assertIn("0.0615€/h", text)
+        self.assertEqual(o_history, before_o)
+        self.assertEqual(monitor.usage.history(), before_v)
 
     def test_vllm_renderer_marks_missing_histories(self):
         history = vllm._new_history()
@@ -1236,9 +1672,9 @@ class UsageTrackerTests(unittest.TestCase):
                          generation=500000, requests=2),
             now=second, server_start=100,
         )
-        expected = (
-            800000 * 0.0892 + 200000 * 0.0106 + 500000 * 0.255
-        ) / 1000000
+        # Current T3 overrides: USD/M input 0.08925, cache read 0.010625,
+        # output 0.255, converted at 1 USD = 0.85 EUR.
+        expected = 0.17087125
         self.assertEqual(tracker.today(date)["n"], 2)
         self.assertEqual(tracker.today(date)["in"], 1000000)
         self.assertEqual(tracker.today(date)["out"], 500000)
@@ -1561,7 +1997,7 @@ class InteractiveSwitchTests(unittest.TestCase):
                 mock.patch.dict(main.VLLM_MODELS, {"fresh": "Fresh Model"}, clear=True), \
                 mock.patch.dict(
                     main.MENUS,
-                    {"model_menu": (("fresh", "Fresh Model"), ("back", "Back"))},
+                    {"model_menu": (("fresh", "Fresh Model"), (None, "Back"))},
                 ), \
                 mock.patch.object(main.common, "write_frame") as write_frame, \
                 mock.patch.object(main.sys, "stdout", new=io.StringIO()):
@@ -1591,7 +2027,7 @@ class InteractiveSwitchTests(unittest.TestCase):
                 mock.patch.dict(main.VLLM_MODELS, {"fresh": "Fresh Model"}, clear=True), \
                 mock.patch.dict(
                     main.MENUS,
-                    {"model_menu": (("fresh", "Fresh Model"), ("back", "Back"))},
+                    {"model_menu": (("fresh", "Fresh Model"), (None, "Back"))},
                 ), \
                 mock.patch.object(main.common, "write_frame") as write_frame, \
                 mock.patch.object(main.sys, "stdout", new=io.StringIO()):
@@ -1714,7 +2150,7 @@ class MenuTests(unittest.TestCase):
     def test_graph_settings_are_a_single_main_menu_item(self):
         self.assertEqual(
             [action for action, _ in main.MENU_ITEMS],
-            ["ollama", "vllm", "graph", "quit"],
+            ["ollama", "vllm", "graph", "kv", "quit"],
         )
         main_text = "\n".join(
             main.menu_lines("vllm", main.GRAPH_SETTINGS_INDEX)
@@ -1894,6 +2330,56 @@ class BackendDetectionTests(unittest.TestCase):
                 main.detect_backend("http://127.0.0.1:8000")
 
 
+class EventSnapshotTests(unittest.TestCase):
+    def test_reads_only_the_first_inflight_snapshot(self):
+        snapshot = {
+            "type": "inflight",
+            "data": json.dumps({
+                "operation": "snapshot",
+                "requests": [{"id": "1", "model": "m"}],
+            }),
+        }
+        upsert = {
+            "type": "inflight",
+            "data": json.dumps({
+                "operation": "upsert",
+                "request": {"id": "2", "model": "m"},
+            }),
+        }
+        stream = io.BytesIO((
+            "event:message\ndata:" + json.dumps({"type": "modelStatus"}) +
+            "\n\nevent:message\ndata:" + json.dumps(snapshot) +
+            "\n\nevent:message\ndata:" + json.dumps(upsert) + "\n\n"
+        ).encode())
+
+        requests = vllm._event_snapshot(stream)
+        self.assertEqual(requests, [{"id": "1", "model": "m"}])
+
+    def test_missing_snapshot_remains_unknown(self):
+        stream = io.BytesIO(
+            b"event:message\ndata:{\"type\":\"inflight\",\"data\":\"{}\"}\n\n"
+        )
+        self.assertIsNone(vllm._event_snapshot(stream))
+
+    def test_client_extraction_keeps_only_safe_fields(self):
+        request = {
+            "model": "m",
+            "remote_ip": "192.168.1.20",
+            "req_path": "/v1/chat/completions",
+            "req_headers": {
+                "User-Agent": "test-client/1.0",
+                "Authorization": "secret",
+                "X-Session-Id": "private-session",
+            },
+        }
+        clients = vllm.clients_from_requests([request, request, request])
+        self.assertEqual(clients, {
+            "m": [("192.168.1.20", "/v1/chat/completions", "test-client/1.0")]
+        })
+        self.assertNotIn("secret", repr(clients))
+        self.assertNotIn("private-session", repr(clients))
+
+
 class SwapMonitorTests(unittest.TestCase):
     def test_idle_and_loading_clear_previous_model(self):
         monitor = vllm.Monitor("http://127.0.0.1:8000")
@@ -1914,12 +2400,90 @@ class SwapMonitorTests(unittest.TestCase):
         monitor = vllm.Monitor("http://127.0.0.1:8000")
         monitor.usage = mock.Mock()
         monitor.refresh_metadata = mock.Mock()
+        monitor.refresh_clients = mock.Mock()
         monitor.fetch = mock.Mock(side_effect=[
             '{"running":[{"model":"m","state":"ready","proxy":"http://127.0.0.1:18000"}]}',
             metric("vllm:num_requests_running", 1)])
         monitor.poll()
         self.assertEqual(monitor.upstream, "http://127.0.0.1:18000")
+        self.assertEqual(monitor.access_url, "http://127.0.0.1:8000")
         self.assertTrue(monitor.samples)
+
+
+class WorkerListTests(unittest.TestCase):
+    def test_lists_each_worker_with_the_accessing_proxy(self):
+        monitor = mock.Mock()
+        monitor.models = ["m"]
+        monitor.access_url = "http://127.0.0.1:8000"
+        groups = [("m", "0"), ("m", "1")]
+
+        lines = vllm.worker_lines(monitor, groups)
+        self.assertEqual(lines[1], "Worker        Client")
+        self.assertNotIn("Client/Proxy", "\n".join(lines))
+        endpoint_rows = [
+            line for line in lines if "http://127.0.0.1:8000/v1" in line
+        ]
+        self.assertEqual(len(endpoint_rows), 2)
+        self.assertIn("configured proxy", "\n".join(lines))
+        self.assertNotIn("18000", "\n".join(lines))
+        self.assertGreaterEqual(
+            len(lines[2]), max(len(line) for line in lines[3:-1])
+        )
+
+    def test_marks_an_unknown_client_as_not_exposed(self):
+        monitor = mock.Mock()
+        monitor.models = ["m"]
+        monitor.access_url = None
+        monitor.clients = None
+
+        lines = vllm.worker_lines(monitor, [("m", "0")])
+        self.assertIn("not exposed", "\n".join(lines))
+        self.assertNotIn("http://127.0.0.1:18000", "\n".join(lines))
+
+    def test_shows_observed_clients_without_inventing_engine_mapping(self):
+        monitor = mock.Mock()
+        monitor.models = ["m"]
+        monitor.access_url = "http://127.0.0.1:8000"
+        monitor.clients = {
+            "m": [("192.168.1.20", "/v1/chat/completions", "test-client/1.0")]
+        }
+
+        lines = vllm.worker_lines(monitor, [("m", "0"), ("m", "1")])
+        text = "\n".join(lines)
+        self.assertIn("model clients (engine unknown)", text)
+        self.assertIn("192.168.1.20", text)
+        self.assertIn("test-client/1.0", text)
+        self.assertNotIn("18000", text)
+
+    def test_repeats_model_column_for_every_client_row(self):
+        monitor = mock.Mock()
+        monitor.models = ["m"]
+        monitor.access_url = None
+        monitor.clients = {
+            "m": [
+                ("192.168.1.20", "/v1/chat/completions", "client-a"),
+                ("192.168.1.21", "/v1/chat/completions", "client-b"),
+            ]
+        }
+
+        lines = vllm.worker_lines(monitor, [("m", "0")])
+        prefix = f"{'m':<13} "
+        rows = [line for line in lines[3:-1] if line.startswith(prefix)]
+        self.assertEqual(len(rows), 2)
+        self.assertTrue(all(row.startswith(prefix) for row in rows))
+        self.assertEqual(len(lines[2]), vllm.W)
+        self.assertTrue(
+            all(len(line) <= vllm.W for line in lines[1:-1])
+        )
+
+    def test_marks_a_successful_snapshot_without_clients(self):
+        monitor = mock.Mock()
+        monitor.models = ["m"]
+        monitor.access_url = "http://127.0.0.1:8000"
+        monitor.clients = {"m": []}
+
+        lines = vllm.worker_lines(monitor, [("m", "0")])
+        self.assertIn("no active clients", "\n".join(lines))
 
 
 class ModelMenuTests(unittest.TestCase):
@@ -1936,22 +2500,9 @@ class ModelMenuTests(unittest.TestCase):
         self.addCleanup(patch.stop)
         main.refresh_models()
 
-    def choose(self, backend_name, keys):
-        backend = mock.Mock()
-        backend.name = backend_name
-        backend.monitor.models = ["qwen4-satellitedown"] if backend_name == "vllm" else []
-        backend.failed = False
-        with mock.patch.object(main, "TerminalInput"), \
-                mock.patch.object(main, "read_key", side_effect=keys), \
-                mock.patch.object(main.common, "write_frame") as write_frame, \
-                mock.patch.object(main, "stdout_isatty", return_value=False), \
-                mock.patch.object(main.sys, "stdout", new=io.StringIO()):
-            result = main.run(backend, interactive=True)
-        return result, write_frame
-
     def test_reopen_reads_new_profiles_and_removes_old_ones(self):
         self.catalog.write_text("models:\n  fresh: {name: New model}\n  other: {}")
-        result, _ = self.choose("vllm", ["\x1b[D", "\r", "\r", "\r"])
+        result = self.choose("vllm", ["\x1b[D", "\r", "\r", "\r"])
         self.assertEqual(result.model, "fresh")
         self.assertEqual(main.VLLM_MODELS, {"fresh": "New model", "other": "other"})
 
@@ -1962,28 +2513,46 @@ class ModelMenuTests(unittest.TestCase):
                 self.catalog.write_text(content)
             main.refresh_models()
             self.assertTrue(main.catalog_error)
-            self.assertEqual(main.MENUS["model_menu"], (("back", "Back"),))
+            self.assertEqual(main.MENUS["model_menu"], ((None, "Back"),))
 
-    def test_back_returns_to_main_menu_without_switch_request(self):
-        result, write_frame = self.choose(
-            "vllm",
-            ["\x1b[D", "\r"] + ["\x1b[B"] * 3 + ["\r", KeyboardInterrupt()],
-        )
-        self.assertEqual(result, 0)
-        frames = [common.ANSI_ESCAPE.sub("", "\n".join(call.args[0]))
-                  for call in write_frame.call_args_list]
-        self.assertTrue(frames[-1].startswith("Menu"))
-        self.assertNotIsInstance(result, main.SwitchRequest)
+    def choose(self, backend_name, keys):
+        backend = mock.Mock()
+        backend.name = backend_name
+        backend.monitor.models = ["qwen4-satellitedown"] if backend_name == "vllm" else []
+        with mock.patch.object(main, "TerminalInput"), \
+                mock.patch.object(main, "read_key", side_effect=keys), \
+                mock.patch.object(main.common, "write_frame"), \
+                mock.patch.object(main, "stdout_isatty", return_value=False):
+            return main.run(backend, interactive=True)
+
+    def test_vllm_selection_includes_live_ram_and_next_load(self):
+        with mock.patch.object(common, "ram", return_value=(87.1, 121.7)), \
+                mock.patch("llm_top_kv.model_memory", return_value=(131072, 4, 43.49, 20.5)):
+            lines = main.menu_lines("vllm", 0, model_menu=True,
+                                    samples={("vllm:kv_cache_usage_perc", ()): 0.125})
+        text = common.ANSI_ESCAPE.sub("", "\n".join(lines))
+        self.assertIn("87.1 / 121.7 GiB", text)
+        self.assertIn("12.5% used", text)
+        self.assertIn("43.49     20.50", text)
+        self.assertLessEqual(max(map(len, text.splitlines())), 80)
+
+    def test_kv_menu_from_both_backends(self):
+        for backend in ("ollama", "vllm"):
+            with mock.patch("llm_top_kv_menu.CacheMenu") as menu:
+                menu.return_value.handle.return_value = True
+                keys = ["\x1b[D"] + ["\x1b[B"] * 3 + ["\r", "\x1b", "\x1b[B", "\r"]
+                self.assertEqual(self.choose(backend, keys), 0)
+                menu.return_value.handle.assert_called_once_with("escape", "\x1b")
 
     def test_from_ollama(self):
-        result, _ = self.choose(
+        result = self.choose(
             "ollama", ["\x1b[D", "\x1b[B", "\r", "\x1b[B", "\r", "\r"]
         )
         self.assertEqual((result.target, result.model), ("vllm", "qwen4-35b-a3b"))
 
     def test_from_vllm_with_escape_and_reopen(self):
         keys = ["\x1b[D", "\r", "\x1b", "\r", "\x1b[B", "\r", "\r"]
-        result, _ = self.choose("vllm", keys)
+        result = self.choose("vllm", keys)
         self.assertEqual((result.target, result.model), ("vllm", "qwen3.8-nvfp4"))
 
     def test_force_switch_arguments(self):
@@ -2008,6 +2577,93 @@ class ModelMenuTests(unittest.TestCase):
             main.main(["switch", "vllm", "--model", "qwen3-coder-next"])
         run.assert_called_once_with(["/switch/run_vllm", "qwen3-coder-next"], check=False)
 
+
+class PromptTests(unittest.TestCase):
+    def test_request_uses_public_endpoint_and_key(self):
+        monitor = vllm.Monitor("http://example.test/", api_key="test")
+        monitor.upstream = "http://worker.test"
+        with mock.patch.object(vllm.urllib.request, "urlopen") as post:
+            chunks = []
+
+            def stream():
+                yield b'data: {"choices":[{"delta":{"content":"O"}}]}\n'
+                self.assertEqual(chunks, ["O"])
+                yield b'data: {"choices":[{"delta":{"content":"K"},"finish_reason":"stop"}]}\n'
+                self.assertEqual(chunks, ["O", "K"])
+                yield b'data: {"choices":[],"usage":{"completion_tokens":2}}\n'
+                yield b'data: [DONE]\n'
+
+            post.return_value.__enter__.return_value = stream()
+            result = monitor.test_prompt("model", "Grüße", chunks.append)
+            self.assertEqual(result, vllm.PromptResult("OK", 2, "stop"))
+        request = post.call_args.args[0]
+        self.assertEqual(request.full_url, "http://example.test/v1/chat/completions")
+        self.assertEqual(request.get_header("Authorization"), "Bearer test")
+        data = json.loads(request.data)
+        self.assertTrue(data["stream"])
+        self.assertTrue(data["stream_options"]["include_usage"])
+        self.assertEqual(data["model"], "model")
+        self.assertEqual(data["messages"], [{"role": "user", "content": "Grüße"}])
+
+    def test_mistral_uses_reasoning_effort_without_chat_template_kwargs(self):
+        monitor = vllm.Monitor("http://example.test")
+        with mock.patch.object(vllm.urllib.request, "urlopen") as post:
+            post.return_value.__enter__.return_value = io.BytesIO(
+                b"data: [DONE]\n"
+            )
+            monitor.test_prompt("nemochonk-nano", "Grüße", lambda chunk: None)
+        data = json.loads(post.call_args.args[0].data)
+        self.assertEqual(data["reasoning_effort"], "low")
+        self.assertNotIn("chat_template_kwargs", data)
+
+    def test_vllm_menu_round_trip(self):
+        backend = mock.Mock()
+        backend.name = "vllm"
+        backend.monitor = vllm.Monitor("http://example.test")
+        backend.monitor.models = ["active"]
+        def reply(model, prompt, on_text):
+            on_text("5")
+            on_text("6")
+            return vllm.PromptResult("56", 10, "stop")
+
+        backend.monitor.test_prompt = mock.Mock(side_effect=reply)
+        keys = ["\x1b[D", "\x1b[B", "\x1b[B", "\r", "\x1b[B", "\x1b[B", "\r"]
+        with mock.patch.object(main, "TerminalInput"), \
+                mock.patch.object(main, "read_key", side_effect=keys), \
+                mock.patch("builtins.input", side_effect=["7 mal 8?", ""]), \
+                mock.patch.object(main.sys, "stdout", new=io.StringIO()) as out:
+            self.assertEqual(main.run(backend, interactive=True), 0)
+        backend.monitor.test_prompt.assert_called_once_with("active", "7 mal 8?", mock.ANY)
+        self.assertIn("56", out.getvalue())
+        self.assertIn("10 output tokens", out.getvalue())
+        self.assertIn("t/s (end-to-end)", out.getvalue())
+
+    def test_limit_with_no_visible_answer(self):
+        monitor = vllm.Monitor("http://example.test")
+        monitor.models = ["active"]
+        data = {"choices": [{"delta": {"content": None}, "finish_reason": "length"}],
+                "usage": {"completion_tokens": 2048}}
+        with mock.patch.object(vllm.urllib.request, "urlopen") as post, \
+                mock.patch("builtins.input", side_effect=["test", ""]), \
+                mock.patch.object(main.time, "monotonic", side_effect=[10, 74]), \
+                mock.patch.object(main.sys, "stdout", new=io.StringIO()) as out:
+            post.return_value.__enter__.return_value = io.BytesIO(
+                b"data: " + json.dumps(data).encode() + b"\n\ndata: [DONE]\n")
+            main.prompt_dialog(monitor, mock.MagicMock(), True)
+        self.assertIn("32.00 t/s", out.getvalue())
+        self.assertIn("Token limit reached", out.getvalue())
+        payload = json.loads(post.call_args.args[0].data)
+        self.assertFalse(payload["chat_template_kwargs"]["enable_thinking"])
+
+    def test_cancel_or_starting_skips_request(self):
+        for state, entry in [("", " "), ("", KeyboardInterrupt()), ("starting", "")]:
+            monitor = mock.Mock(models=["active"], swap_status=state)
+            terminal = mock.MagicMock()
+            with mock.patch("builtins.input", side_effect=[entry]), \
+                    mock.patch.object(main.sys, "stdout", new=io.StringIO()):
+                main.prompt_dialog(monitor, terminal, True)
+            monitor.test_prompt.assert_not_called()
+            terminal.__enter__.assert_called_once()
 
 
 if __name__ == "__main__":

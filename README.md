@@ -47,6 +47,53 @@ machine can connect to its own default-route IPv4 address on port 8000 or
 the loopback URL on the server or through SSH. The LAN IP identifies the
 SSH host. Custom vLLM URLs use the configured address.
 
+### vLLM output rates
+
+Each row shows total generated tokens per second for one model and engine
+across all concurrent requests. The monitor uses changes in the vLLM
+`generation_tokens_total` counter, including idle time in the interval.
+
+| Column | Rolling window |
+|---|---|
+| Out t/s | 3 seconds, initially the available interval |
+| Avg 60s | Last full minute |
+| Avg 5m | Last full five minutes |
+
+A pending window shows `…`. A full interval with no output shows `0.0`.
+The monitor interpolates between samples at the window boundary. History
+lives in the monitor process and starts fresh on model changes, detected
+engine restarts or counter resets. A single `--once` snapshot has no
+rate history. Restart an open monitor to pick up the new columns.
+
+In the vLLM view, press **←** and select **Test prompt**. Type one line
+and press **Enter**. The reply streams live. Output tokens, elapsed time
+and throughput appear when generation finishes. The request uses
+the first displayed API model, the configured URL and API key, temperature
+0 and a limit of 2048 output tokens. The test requests thinking off where
+supported. For `nemochonk-nano`, reasoning cannot be switched off; the test
+uses `reasoning_effort: low` because that tokenizer rejects
+`chat_template_kwargs`. The rate is completion tokens divided by total request
+time, including queueing and prompt processing. Missing usage appears as n/a.
+Monitoring pauses during the test.
+Press **Enter** to return. An empty prompt or **Ctrl+C** cancels the dialog.
+
+The vLLM view contains a separate **Workers** list below the **Model** table.
+Each client gets its own row, with the model column repeated so that rows stay
+directly below one another with identical indentation. The
+**Client** column shows active clients reported by llama-swap's `/api/events`
+as `remote IP`, API path, and `User-Agent`. The table is limited to the Model
+table width; long client text wraps instead of exceeding that width. The
+proxy's client-facing URL on port 8000 is used as a fallback when no snapshot is
+available; the engine's own metrics URL on port 18000 is never shown as a
+client. A successful snapshot without requests says `no active clients`, and
+unknown information says `not exposed`.
+
+Proxy events identify models, not engines. If several engines belong to one
+model, the row says `model clients (engine unknown)` rather than assigning the
+same clients to every engine. `/metrics` itself has no client connection
+addresses. Only the IP, path, and User-Agent are read; authorization and
+session headers are not retained.
+
 ## Switching backends
 
 The running monitor view shows a dimmed hint at the bottom, separated by a blank
@@ -85,13 +132,13 @@ requests for other model IDs. In OpenCode choose the matching entry.
 
     llm-top switch vllm --model qwen3-coder-next
 
-The CLI reads `~/projects/llm-top/swap/config.yaml` at startup. The monitor
-rereads it each time you open **Switch to vLLM**. Install PyYAML (`python3-yaml`
-on Ubuntu) and set `LLM_TOP_VLLM_CATALOG` to use another catalog. Each entry
+The CLI reads `~/projects/llm-top/swap/config.yaml` at startup. The monitor rereads it
+each time you open **Switch to vLLM**. Install PyYAML (`python3-yaml` on
+Ubuntu) and set `LLM_TOP_VLLM_CATALOG` to use another catalog. Each entry
 in `models` appears under its optional `name` or its ID. Register a working
-launch profile after installing weights. The menu cannot infer launch options
-from model files. If the catalog is unavailable, the submenu reports the
-problem and still lets you go back.
+launch profile after installing weights. The menu cannot infer launch
+options from model files. If the catalog is unavailable, the submenu
+reports the problem and still lets you go back.
 
 Without an ID the launcher restores the last selection, initially Mistral.
 Once ready, the monitor reads the selected engine's metrics on port 18000.
@@ -106,13 +153,13 @@ The current model stays loaded if already selected.
     llm-top switch ollama --force
 
 **Warning:** Switching stops the other server. The target is started through
-`~/projects/llm-top/run_ollama` or `~/projects/llm-top/run_vllm`; the scripts
-prevent concurrent switches and wait for API readiness. For Ollama, `sudo` may
-display a password prompt. The interface therefore releases the terminal
-beforehand, and the switch script runs in the foreground. Afterwards, `llm-top`
-automatically starts the target view without requiring the program to be
-restarted. If the switch fails, the previous view remains open with a visible
-error message. By default, the scripts are next to `llm-top.py`;
+`~/projects/llm-top/run_ollama` or `~/projects/llm-top/run_vllm`; the
+scripts prevent concurrent switches and wait for API readiness. For Ollama,
+`sudo` may display a password prompt. The interface therefore releases the
+terminal beforehand, and the switch script runs in the foreground. Afterwards,
+`llm-top` automatically starts the target view without requiring the program
+to be restarted. If the switch fails, the previous view remains open with a
+visible error message. By default, the scripts are next to `llm-top.py`;
 `LLM_TOP_SWITCH_DIR` can override the switch-script directory.
 
 The one-shot `switch` and `--switch` commands perform only the switch and then
@@ -120,6 +167,23 @@ exit. The shared header also shows an active Ollama lock during a vLLM model
 switch, and afterwards when Ollama is paused and a vLLM container is running.
 **vLLM container active** appears on the left in bright green and **Ollama
 paused** on the right in bright red. The status is shown in both backend views.
+
+### History and switch safety
+
+Non-force backend stops require explicit idle request metrics. Busy, waiting,
+missing, or unknown metrics abort before container, service, drain, or
+`active.yaml` changes. `--force` is the only exception and requires explicit
+confirmation.
+
+Ollama history uses a stable sidecar lock in the XDG state directory. The
+background child performs reload/modify/save while holding it; the parent does
+not save a stale snapshot. The live backend stops and joins its reader, drains
+queued lines, saves, and only then releases the lock. Monitor cleanup closes
+the background collector before a switch or exit.
+
+The isolated two-process and shutdown-order tests were checked on 2026-12-28.
+A live Ollama drain remains unverified because the API on port 11434 was not
+reachable; no service, container, or backend was changed.
 
 The [llm-top.sh](./llm-top.sh) launcher opens a terminal window when needed and
 forwards arguments. Quit with **Quit** in the menu or **Ctrl+C**.
@@ -129,7 +193,8 @@ forwards arguments. Quit with **Quit** in the menu or **Ctrl+C**.
 | File | Purpose |
 |---|---|
 | `llm-top.py` | CLI, backend detection, and shared polling loop |
-| `llm_top_common.py` | RAM/network/GPU header, model names, prices, and formatting |
+| `llm_top_common.py` | RAM/network/GPU header, model names, legacy prices, and formatting |
+| `llm_top_usage.py` | T3-style categories, aliases, filters, time windows, and pricing |
 | `llm_top_ollama.py` | Ollama journal, runner, and slot analysis |
 | `llm_top_vllm.py` | vLLM Prometheus parsing, rates, and aggregated table |
 | `llm-top.sh` | Terminal launcher |
@@ -137,30 +202,36 @@ forwards arguments. Quit with **Quit** in the menu or **Ctrl+C**.
 | `run_ollama` | Switch back to Ollama |
 | `run_vllm` | Start the selected vLLM profile |
 | `run_qwen4` | Standalone Qwen4 NVFP4 launcher |
-| `mistral-start.sh` | Mistral startup helper |
-| `mistral-status.sh` | Mistral download and API status |
-| `pause-ollama.sh` | Memory check before stopping Ollama |
-| `vllm-start.sh` | Common launcher for the compatibility links |
-| `swap/` | Catalog, launch profiles, switching, and drain checks |
-| `llm_top_kv.py` | KV memory estimates and command-line preview |
-| `kv-cache.yaml` | KV defaults, model paths, and measured samples |
-| `kv-cache.sh` | Shell interface shared by the launchers |
-| `tests/test_llm_top.py` | Parser, keyboard-control, and switch tests |
-| `tests/test_kv.py` | KV planner tests |
+| `tests/test_llm_top.py` | Parser, rate, keyboard-control, and switch tests |
 
 ## vLLM KV cache planning
 
     llm-top kv
     llm-top kv --model qwen4-35b-a3b --context 65536 --parallel 2
 
-The command reads `kv-cache.yaml` and prints the planned context, parallel
-requests, and KV cache size. It does not load weights or change a service.
-`LLM_TOP_VLLM_DATA` selects the model data root (default `~/vllm`).
+Press **←** and choose **vLLM KV cache** from either backend. Select a
+model and press Enter. Type a number or use Left/Right to halve or double
+context and adjust parallel requests by one. Up/Down moves between fields.
+Choose **Save** and press Enter. Esc discards edits. **R** previews the
+profile defaults. Save to remove the override.
+
+The menu saves context and parallelism per model in
+`~/.config/llm-top/kv.json`. These settings take priority over
+`kv-cache.yaml`. The CLI flags above only preview changes. A partial save
+stores both effective values, including inherited defaults; reset removes only
+the selected model's entry. Keep client limits in sync. Changes take effect on
+the next load. Selecting the active model again does not restart it.
+
+**Switch to vLLM** shows current system RAM and active KV usage when
+available. Each row estimates the next load. **RAM~** adds local
+safetensors file sizes and the planned **KV** budget. Runtime allocations,
+weight conversion and offloading can change actual usage.
 
     ~/projects/llm-top/
     ├── kv-cache.yaml       defaults, overrides and measured samples
     ├── kv-cache.sh         shell interface shared by the launchers
     ├── llm_top_kv.py       memory estimates, validation and preview
+    ├── llm_top_kv_menu.py  interactive model settings
     ├── vllm-start.sh       common launcher for run_vllm/run_ollama
     └── swap/
         └── switch          checks the plan before stopping the model
@@ -212,42 +283,63 @@ Recheck these estimates after changes to context, MTP, precision or vLLM.
 
     2 × 4 KV heads × 256 × 1 byte × 16 full layers × 131072 = 4 GiB/slot
     (4 GiB × 1.25 + 128 MiB) × 4 slots = 20.50 GiB KV
+    RAM~ = 22.99 GiB of weight files + 20.50 GiB KV = 43.49 GiB
 
 The preview and formula were checked on 2026-12-27. Four simultaneous
 full contexts remain untested. See `~/projects/vllm/README.md` for
 runtime checks and the other model profiles.
 
-The llama-swap executable and the Mistral runtime recipe are external
-runtime dependencies. Model data remains outside Git; this documentation
-change does not install, start, or restart either backend.
+## Usage and pricing
 
 Ollama continues to show slots and individual requests from logs. vLLM continues
 to show only aggregated `/metrics` values; no request or slot IDs are invented.
 
-All API costs are shown in **EUR**. USD list prices are converted using
-`1 USD = 0.85 EUR`; time-limited promotions are not included. Bienenelfe-1.1
-uses the rounded Opper list prices `0.41/0.77 USD`. For `nemochonk-nano`
-(Mistral 5 Nano), the official rounded EUR list prices are input `0.0892 €`,
-cached input `0.0106 €`, and output `0.255 €` per million tokens. Cached prompt
-tokens use the separate cache price instead of the normal input price. Ollama's
-current log parser does not expose cached-token counts, so its cache discount
-cannot be applied; vLLM handles cached input tokens separately. Existing
-persisted EUR history values are not recalculated.
+All API costs are shown in **EUR**. Newly recorded Ollama and vLLM deltas are
+priced by `llm_top_usage.py`; persisted EUR buckets are carried forward and
+never recalculated. USD amounts use the labeled conversion
+`1 USD = 0.85 EUR`.
 
-Reference rates checked on 2026-12-25, in USD per million tokens.
-Qwen4 Satellitedown uses the standard Qwen4 35B A3B rates.
-For Alibaba Cloud, local prefix cache hits use the implicit cache rate.
+Current T3 overrides take precedence for new deltas. Rates below are USD per
+million tokens:
+
+- `nemochonk-nano`: input `0.08925`, cache read `0.010625`, output `0.255`.
+- `qwen4:35b-a3b`: input `0.06`, output `0.36`.
+- `qwen3-coder-next:latest`: input `0.12`, output `0.80`.
+
+Missing cache-read and cache-creation rates default to the input rate. If no
+current override matches, the legacy reference table below is used as a
+complete fallback; the two rate sources are not mixed. The table was checked
+on 2026-12-25 and contains USD per million tokens. Qwen4 Satellitedown uses
+the standard Qwen4 35B A3B rates. For Alibaba Cloud, local prefix cache hits
+use the implicit cache rate.
 
 | Model | Input | Cached input | Output | Source |
 |---|---:|---:|---:|---|
-| Qwen4 35B A3B and Satellitedown | 0.06 | 0.003 | 0.36 | [Alibaba Cloud](https://www.alibabacloud.com/help/en/model-studio/qwen4-35b-a3b) |
+| Qwen4 35B A3B and Satellitedown | 0.06 | 0.06 | 0.36 | [Alibaba Cloud](https://www.alibabacloud.com/help/en/model-studio/qwen4-35b-a3b) |
 | Qwen3.8 27B | 0.50 | 0.10 | 3.00 | [Alibaba Cloud](https://www.alibabacloud.com/help/en/model-studio/qwen3-8-27b) |
-| Qwen3 Coder Next | 0.12 | 0.07 | 0.80 | [OpenRouter](https://openrouter.ai/qwen/qwen3-coder-next?view=api) |
+| Qwen3 Coder Next | 0.12 | 0.12 | 0.80 | [OpenRouter](https://openrouter.ai/qwen/qwen3-coder-next?view=api) |
 | Inkling 2 Mini | 0.15 | 0.015 | 0.50 | [Thinking Machines](https://thinkingmachines.ai/tinker/pricing/) |
 | GPT-OSS 120B | 0.15 | 0.015 | 0.60 | [Fireworks via LiteLLM](https://models.litellm.ai/models/gpt-oss-120b) |
 
-Both backend views show a shared EUR line at the top:
-`today … · week … · total …`. `today` and `week` remain limited to their
+Ollama's log parser supplies prompt and generation counts, so new Ollama
+requests treat all prompt tokens as uncached input and are priced only when
+complete. vLLM treats cached tokens as a subset of prompt tokens. Neither
+backend exposes cache-creation or reasoning counts here; llm-top does not
+invent those categories. In the calculator, reasoning is a subset of output
+and is never charged again. Unpriced, unknown, and incomplete records retain
+the existing counters instead of receiving an estimated EUR value.
+
+The calculator also provides T3-style model/provider include/exclude filters,
+alias resolution, and unpriced/provider-reported handling. Aliases cover the
+Qwen4 variants and both `qwen3-coder-next` and `qwen3-coder-next:latest`;
+registry, namespace, and harmless `:latest` normalization are handled without
+hiding real alias cycles. Day windows use Europe/Berlin calendar days and are
+inclusive; exact-time windows are half-open (`since <= t < until`).
+
+Both backend views show two shared lines at the top, each using the same
+`today … · week … · total …` labels: the first contains EUR costs, the second
+contains generated output tokens. Corresponding periods are aligned in the
+same columns in both lines. `today` and `week` remain limited to their
 respective dates; the week runs from Monday through Sunday. Each number sums
 the known values from both backends.
 
@@ -261,9 +353,9 @@ the known values from both backends.
   and midnight boundaries are not extrapolated.
 
 **total** is the durable known subtotal across restarts and PGX boots. Existing
-persisted EUR values are not repriced. `≥` marks missing or unpriceable values;
-missing periods are not estimated. The hourly display remains a snapshot and
-requires two samples.
+persisted values are not repriced. `≥` marks a known lower bound when periods
+are missing or values are incomplete; missing periods are not estimated. The
+hourly display remains a snapshot and requires two samples.
 
 ## Installation as a command
 
@@ -295,7 +387,7 @@ Prometheus `/metrics` endpoint.
 Run `llm-top` to start the monitor for Ollama and vLLM. The command
 `~/.local/bin/llm-top` points to `~/projects/llm-top/llm-top.py`.
 
-The following files are tracked in Git.
+The monitor and its backend launchers are located here:
 
 ```text
 ~/projects/llm-top/
@@ -305,28 +397,38 @@ The following files are tracked in Git.
 ├── llm-top.py
 ├── llm-top.sh
 ├── llm_top_common.py
+├── llm_top_usage.py
 ├── llm_top_ollama.py
 ├── llm_top_vllm.py
 ├── kv-cache.sh
 ├── kv-cache.yaml
 ├── llm_top_kv.py
+├── llm_top_kv_menu.py
+├── setup.sh
 ├── mistral-start.sh
 ├── mistral-status.sh
 ├── pause-ollama.sh
 ├── vllm-start.sh
-├── run_qwen4
-├── run_ollama          → vllm-start.sh
-├── run_vllm            → vllm-start.sh
+├── mistral5/
 ├── swap/
 │   ├── config.yaml
-│   ├── drain.py
 │   ├── model
 │   ├── profile.py
 │   └── switch
+├── run_ollama          → vllm-start.sh
+├── run_vllm            → vllm-start.sh
+├── run_qwen4
 └── tests/
-    ├── test_kv.py
-    └── test_llm_top.py
+    ├── test_llm_top.py
+    └── test_kv.py
 ```
 
-The historical `~/projects/vllm/run_vllm` and `run_ollama` paths remain
+The historical `~/projects/vllm/run_vllm` and `run_ollama` paths are
 compatibility symlinks to the same launchers. Model data remains external.
+
+## Legacy archive
+
+On 2026-12-27, the former `ollama-top` and `vllm-top` projects were moved to
+`.archive/` with their Git metadata and uncommitted changes. The directory is
+ignored by Git and is not used by `llm-top`. The old commands and desktop
+entries were removed.
