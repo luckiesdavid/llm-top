@@ -1,0 +1,25 @@
+# Per model overrides inherit the defaults. Values are per GB10 instance.
+# sample.gib and sample.tokens are whole-run totals, not per-slot values.
+# The planner derives bytes per token and applies parallel only afterwards.
+defaults:
+  context: 131072
+  parallel: 4
+  reserve_percent: 25
+  ceiling_gib: 48
+models:
+  nemochonk-nano:
+    config: ~/models/NemoChonk-Nano-95B-A7B-Preview/params.json
+    # FP8 sparse MQA + MTP, measured at 131072 tokens per request.
+    sample: {gib: 32.79, tokens: 4839316}
+  qwen4-35b-a3b:
+    # Relative config paths are resolved below LLM_TOP_VLLM_DATA (default: ~/vllm).
+    config: qwen4-nvfp4/model/config.json
+    # NVFP4 + FP8 index + MTP. Same layout for Satellitedown.
+    sample: &qwen4 {gib: 41.20, tokens: 4065906}
+  qwen4-satellitedown:
+    sample: *qwen4
+  qwen3.8-nvfp4:
+    config: ~/.cache/huggingface/hub/models--RedHatAI--Qwen3.8-27B-NVFP4/snapshots/e1c2687c627d831da064fc52c589cd5e175bf59a/config.json
+  qwen2.5-coder-0.5b:
+    config: ~/.cache/huggingface/hub/models--Qwen--Qwen2.5-Coder-0.5B-Instruct/snapshots/ea3f2471cf1b1f0db85067f1ef93848e38e88c25/config.json
+    context: 32768

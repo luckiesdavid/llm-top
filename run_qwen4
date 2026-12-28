@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+set -eo pipefail
+MANAGEMENT_DIR=$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)
+DATA_DIR=${LLM_TOP_VLLM_DATA:-$HOME/vllm}
+model_dir="$DATA_DIR/qwen4-nvfp4"
+source "$MANAGEMENT_DIR/kv-cache.sh"
+pgx_kv_plan "qwen4-35b-a3b"
+if systemctl --user is-active --quiet pgx-swap; then echo "Modellwahl aktiv. Erst run_ollama ausführen."; exit 1; fi
+cd "$model_dir"
+if [[ ! -f ready ]] || ! python3 - <<'PY'
+import json,pathlib
+m=json.load(open('manifest.json'))
+assert open('ready').read()==m['sha']=='151b6076f903ebae4044c9298e599ad7f8345619'
+for i in m['siblings']:
+    assert (pathlib.Path('model')/i['rfilename']).stat().st_size==i['size']
+PY
+then echo 'Qwen4 noch unvollständig. Kein Wechsel.'; exit 1; fi
+image=$(docker image inspect --format '{{.Id}}' vllm/vllm-openai:nightly)
+exec 9>"$MANAGEMENT_DIR/.wechsel.lock"
+flock -n 9 || exit 1
+running=$(docker ps --format '{{.Names}}')
+if grep -qx vllm <<< "$running"; then
+  echo 'vLLM läuft bereits. Erst Anfragen abschließen und run_ollama verwenden.'
+  exit 1
+fi
+if grep -qx nemochonk <<< "$running"; then
+  curl -fsS --max-time 5 http://127.0.0.1:8000/metrics |
+    awk '/^vllm:num_requests_(running|waiting)[{ ]/{n++; busy+= $2}
+         END {exit !(n>=2 && busy==0)}' ||
+    { echo 'Mistral belegt oder Status unbekannt.'; exit 1; }
+  docker stop nemochonk
+fi
+source "$MANAGEMENT_DIR/pause-ollama.sh" 100
+if docker container inspect vllm >/dev/null 2>&1; then docker rm vllm; fi
+docker run -d --name vllm --gpus all --ipc host --network host \
+  -v "$model_dir/model:/model:ro" -v "$model_dir/cache:/root/.cache/vllm" \
+  -e HF_HUB_OFFLINE=1 -e VLLM_USE_RUST_FRONTEND=1 \
+  -e VLLM_ENGINE_READY_TIMEOUT_S=1800 \
+  "$image" /model --host 127.0.0.1 --port 8000 \
+  --served-model-name qwen4-35b-a3b --trust-remote-code \
+  --enable-prefix-caching --max-model-len "$kv_context" --max-num-seqs "$kv_parallel" \
+  --disable-flashinfer-autotune --kv-cache-dtype nvfp4 \
+  --attention-config.indexer_kv_dtype fp8 --gpu-memory-utilization 0.75 --kv-cache-memory-bytes "$kv_bytes" \
+  --enable-auto-tool-choice --tool-call-parser qwen4 \
+  --reasoning-parser qwen4 --language-model-only \
+  --speculative-config '{"method":"mtp","num_speculative_tokens":3,"index_share_for_mtp_iteration":true}'
+echo 'Qwen4 startet. Log mit docker logs -f vllm'
+for i in {1..400}; do
+  [[ $(docker inspect -f '{{.State.Running}}' vllm) == true ]] || break
+  if curl -fs --max-time 3 http://127.0.0.1:8000/v1/models | grep -q qwen4-35b-a3b; then
+    echo 'Qwen4 bereit.'; exit 0
+  fi
+  sleep 5
+done
+echo 'API nicht bereit. Prüfe docker logs vllm.'
+exit 1

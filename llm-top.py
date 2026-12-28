@@ -27,7 +27,7 @@ import llm_top_vllm as vllm
 POLL_INTERVAL = 0.5
 OLLAMA_URL = "http://127.0.0.1:11434"
 SWITCH_DIR = os.environ.get(
-    "LLM_TOP_SWITCH_DIR", os.path.expanduser("~/projects/vllm"))
+    "LLM_TOP_SWITCH_DIR", os.path.dirname(os.path.realpath(__file__)))
 SWITCH_SCRIPTS = {"ollama": "run_ollama", "vllm": "run_vllm"}
 ESCAPE_SEQUENCE_TIMEOUT = 0.02
 SPECIAL_KEYS = {
@@ -58,25 +58,63 @@ GRAPH_MENU_ITEMS = (
     ("back", "Back"),
 )
 GRAPH_SETTINGS_INDEX = 2
-VLLM_MODELS = {
-    "nemochonk-nano": "Mistral 5 Nano",
-    "qwen4-35b-a3b": "Qwen4 35B A3B",
-    "qwen4-satellitedown": "Qwen4 Satellitedown",
-    "qwen3.8-nvfp4": "Qwen3.8 27B",
-    "qwen3-coder-next": "Qwen3-Coder-Next 80B",
-}
-MODEL_MENU_ITEMS = (*VLLM_MODELS.items(), ("back", "Back"))
-MENUS = {None: MENU_ITEMS, "graph_menu": GRAPH_MENU_ITEMS,
-         "model_menu": MODEL_MENU_ITEMS}
+PROJECT_DIR = os.path.dirname(os.path.realpath(__file__))
+CATALOG = os.path.expanduser(os.environ.get(
+    "LLM_TOP_VLLM_CATALOG", os.path.join(PROJECT_DIR, "swap", "config.yaml")))
+MENUS = {None: MENU_ITEMS, "graph_menu": GRAPH_MENU_ITEMS}
+BACKEND_LABELS = {"ollama": "Ollama", "vllm": "vLLM"}
+VLLM_MODELS = {}
+catalog_error = ""
+
+
+def refresh_models():
+    """Keep the CLI and the menu in sync with the launcher's full catalog."""
+    global catalog_error
+    try:
+        import yaml
+        with open(CATALOG, encoding="utf-8") as stream:
+            profiles = yaml.safe_load(stream)["models"]
+        if not isinstance(profiles, dict) or not profiles:
+            raise ValueError
+        models = {}
+        for key, profile in profiles.items():
+            if not isinstance(key, str) or not key or not isinstance(profile, dict):
+                raise ValueError
+            label = profile.get("name") or key
+            if not isinstance(label, str) or not label.isprintable():
+                raise ValueError
+            models[key] = label
+    except ImportError:
+        catalog_error = "Install PyYAML to read the vLLM catalog."
+        models = {}
+    except (OSError, ValueError, TypeError, KeyError, yaml.YAMLError):
+        catalog_error = f"Cannot read models from {CATALOG}"
+        models = {}
+    else:
+        catalog_error = ""
+    VLLM_MODELS.clear()
+    VLLM_MODELS.update(models)
+    MENUS["model_menu"] = (*models.items(), ("back", "Back"))
+
+
+refresh_models()
 PARENT_INDEX = {"graph_menu": GRAPH_SETTINGS_INDEX, "model_menu": 1}
 
 
 class SwitchRequest:
     """Internal signal requesting a switch to another backend."""
 
-    def __init__(self, target, model=None):
+    def __init__(self, target, model=None, force=False):
         self.model = model
         self.target = target
+        self.force = force
+
+
+def switch_label(request):
+    """Display name of the target of a confirmed switch request."""
+    if request.model:
+        return VLLM_MODELS.get(request.model, request.model)
+    return BACKEND_LABELS.get(request.target, request.target)
 
 
 class TerminalInput:
@@ -152,9 +190,9 @@ def menu_lines(backend_name, selected, graph_menu=False, model_menu=False, activ
     settings = common.display
     visibility = "visible" if settings.graph_visible else "hidden"
     if model_menu:
-        items = MODEL_MENU_ITEMS
+        items = MENUS["model_menu"]
         title = "Switch to vLLM"
-        hint = "Only the selected model will be available via the API."
+        hint = catalog_error or "Only the selected model will be available via the API."
     else:
         items = GRAPH_MENU_ITEMS if graph_menu else MENU_ITEMS
         title = "Graph settings" if graph_menu else "Menu"
@@ -163,7 +201,7 @@ def menu_lines(backend_name, selected, graph_menu=False, model_menu=False, activ
     for index, (action, label) in enumerate(items):
         if action == "graph_toggle":
             label = "Show graph" if not settings.graph_visible else "Hide graph"
-        if action == (active if model_menu else backend_name):
+        if action is not None and action == (active if model_menu else backend_name):
             label += " (active)"
         prefix = "> " if index == selected else "  "
         color = common.CYN if index == selected else ""
@@ -177,9 +215,44 @@ def menu_lines(backend_name, selected, graph_menu=False, model_menu=False, activ
     return lines
 
 
+def menu_endpoint(backend):
+    """Endpoint line shown above the menu and the switch confirmation."""
+    return (vllm.api_line(backend.monitor) if backend.name == "vllm"
+            else common.api_line("Ollama", 11434))
+
+
+def confirm_lines(label, note=None, force=False):
+    """Build a normal or explicitly confirmed force switch overlay."""
+    if force:
+        title = f"Force switch to {label}?"
+        warning = "Running and queued requests will be cancelled."
+        hint = "Enter/y confirm force · Left/Esc cancel"
+    else:
+        title = f"Switch to {label}?"
+        warning = None
+        hint = "Enter confirm · f force · Left/Esc go back"
+    lines = [f"{common.BOLD}{title}{common.RST}", ""]
+    if note:
+        lines.append(f"{common.BOLD}{note}{common.RST}")
+        lines.append("")
+    if warning:
+        lines.append(f"{common.BOLD}{warning}{common.RST}")
+        lines.append("")
+    lines.append(f"{common.BOLD}{hint}{common.RST}")
+    return lines
+
+
+def bold_line(line):
+    """Make a possibly styled line bold without losing its colors."""
+    return (f"{common.BOLD}"
+            f"{line.replace(common.RST, common.RST + common.BOLD)}"
+            f"{common.RST}")
+
+
 def activate_menu_item(item, backend_name):
     """Apply an item and return a switch, quit, or menu navigation signal."""
     if item == "vllm":
+        refresh_models()
         return "model_menu"
     if item in VLLM_MODELS:
         return SwitchRequest("vllm", item)
@@ -214,25 +287,17 @@ def stdout_isatty():
         return False
 
 
-def confirm_switch(name):
-    """Ask before stopping the current backend; default to cancellation."""
-    try:
-        answer = input(
-            f"Switch to {name}? The other server will be stopped. [y/N] "
-        )
-    except (EOFError, KeyboardInterrupt, OSError):
-        return False
-    return answer.strip().lower() in ("y", "yes")
-
-
-def switch_backend(name, model=None):
+def switch_backend(name, model=None, *, force=False):
     """Run the existing backend switch script and wait for its result."""
     script = os.path.join(SWITCH_DIR, SWITCH_SCRIPTS[name])
     if not os.path.isfile(script) or not os.access(script, os.X_OK):
         raise RuntimeError(f"Switch script is not executable: {script}")
     print(f"Selecting {VLLM_MODELS.get(model, name)} …", flush=True)
+    command = [script, model] if model else [script]
+    if force:
+        command.append("--force")
     try:
-        result = subprocess.run([script, model] if model else [script], check=False)
+        result = subprocess.run(command, check=False)
     except OSError as error:
         raise RuntimeError(f"Could not start switch script: {error}") from error
     if result.returncode:
@@ -305,7 +370,8 @@ def make_backend(name, url):
 def run(backend, once=False, interactive=None, notice=None):
     """Run one backend lifecycle with keyboard controls.
 
-    A switch key ends only the current backend view and returns a SwitchRequest.
+    A switch key opens a confirmation overlay: Enter confirms a normal switch,
+    while f opens a separate force confirmation. Left/Esc returns to the menu.
     The calling monitor then runs the switch script after the terminal and
     backend lifecycle have been cleaned up.
     """
@@ -320,6 +386,8 @@ def run(backend, once=False, interactive=None, notice=None):
     menu_open = False
     submenu = None
     menu_selected = 0
+    confirm_request = None
+    confirm_force = False
     try:
         if terminal is not None:
             terminal.__enter__()
@@ -335,14 +403,20 @@ def run(backend, once=False, interactive=None, notice=None):
             backend.poll()
             models = getattr(getattr(backend, "monitor", None), "models", None)
             active = models[0] if isinstance(models, list) and models else None
-            if menu_open:
+            if confirm_request is not None:
+                note = ("Only the selected model will be available via the API."
+                        if confirm_request.model else None)
+                lines = confirm_lines(
+                    switch_label(confirm_request), note, force=confirm_force
+                )
+                lines.insert(1, bold_line(menu_endpoint(backend)))
+                common.write_frame(lines, plain=plain)
+            elif menu_open:
                 lines = menu_lines(
                     backend.name, menu_selected, graph_menu=submenu == "graph_menu",
                     model_menu=submenu == "model_menu", active=active,
                 )
-                endpoint = (vllm.api_line(backend.monitor) if backend.name == "vllm"
-                            else common.api_line("Ollama", 11434))
-                lines.insert(1, endpoint)
+                lines.insert(1, menu_endpoint(backend))
                 common.write_frame(lines, plain=plain)
             else:
                 backend.render(plain=plain)
@@ -352,6 +426,22 @@ def run(backend, once=False, interactive=None, notice=None):
             if not interactive:
                 time.sleep(POLL_INTERVAL)
             action = key_action(key)
+            if confirm_request is not None:
+                if confirm_force:
+                    if action == "enter" or key in ("y", "Y"):
+                        confirm_request.force = True
+                        return confirm_request
+                    if action in ("left", "escape"):
+                        confirm_request = None
+                        confirm_force = False
+                else:
+                    if action == "enter":
+                        return confirm_request
+                    if key in ("f", "F"):
+                        confirm_force = True
+                    elif action in ("left", "escape"):
+                        confirm_request = None
+                continue
             if not menu_open:
                 if action == "left":
                     menu_open = True
@@ -370,9 +460,13 @@ def run(backend, once=False, interactive=None, notice=None):
                 menu_selected = (menu_selected + 1) % len(items)
             elif action == "enter":
                 item = items[menu_selected][0]
-                result = activate_menu_item(item, backend.name)
+                if submenu == "model_menu" and item not in (None, "back"):
+                    confirm_request = SwitchRequest("vllm", item)
+                    continue
+                result = activate_menu_item(item if item is not None else "back", backend.name)
                 if isinstance(result, SwitchRequest):
-                    return result
+                    confirm_request = result
+                    continue
                 if result == "quit":
                     return 0
                 if result == "close":
@@ -416,22 +510,20 @@ def run_monitor(name, url, once=False):
             return result
 
         # The switch script needs a normal terminal for sudo and its own status
-        # messages. run() has already restored the keyboard.
+        # messages. run() has already restored the keyboard and confirmed the
+        # requested normal or force switch.
         if stdout_isatty():
             sys.stdout.write("\033[2J\033[H")
             sys.stdout.flush()
         try:
-            label = VLLM_MODELS.get(result.model, result.target)
-            if not confirm_switch(label):
-                notice = f"Switch to {label} cancelled"
-                continue
+            options = {"force": True} if getattr(result, "force", False) else {}
             if result.model:
-                switch_backend(result.target, result.model)
+                switch_backend(result.target, result.model, **options)
             else:
-                switch_backend(result.target)
+                switch_backend(result.target, **options)
         except RuntimeError as error:
             # Keep the current view and make the error visible.
-            notice = f"Switch to {label} failed: {error}"
+            notice = f"Switch to {switch_label(result)} failed: {error}"
         else:
             name = result.target
             notice = f"Backend {name} active"
@@ -442,8 +534,8 @@ def main(argv=None):
         description="Terminal monitor for Ollama and vLLM",
         usage=(
             "llm-top [--backend {auto,ollama,vllm}] [--url URL] [--once]\n"
-            "       llm-top switch {ollama,vllm} [--model ID]\n"
-            "       llm-top --switch {ollama,vllm}"
+            "       llm-top switch {ollama,vllm} [--model ID] [--force]\n"
+            "       llm-top --switch {ollama,vllm} [--force]"
         ),
         epilog="""Examples:
   llm-top
@@ -455,7 +547,8 @@ def main(argv=None):
 Keys in the monitor:
   Left arrow   open/close the menu
   Up / Down    navigate the menu
-  Enter        select a menu item
+  Enter        select a menu item, confirm a normal switch
+  f            choose force in a switch confirmation (then Enter or y)
   Ctrl+C       quit
 
 Environment variables:
@@ -466,8 +559,8 @@ Environment variables:
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument(
-        "action", nargs="?", choices=("switch",),
-        help="Switch backends",
+        "action", nargs="?", choices=("switch", "kv"),
+        help="Switch backends or preview vLLM KV budgets",
     )
     parser.add_argument(
         "target", nargs="?", choices=("ollama", "vllm"),
@@ -493,8 +586,22 @@ Environment variables:
         action="store_true",
         help="Query once, display plain text, and exit",
     )
-    parser.add_argument("--model", choices=VLLM_MODELS, help="Serve only this vLLM model")
+    parser.add_argument("--model", choices=VLLM_MODELS, help="Select a vLLM model")
+    parser.add_argument("--force", action="store_true",
+                        help="Cancel running and queued requests when switching")
+    parser.add_argument("--context", type=int, help="Preview context tokens with kv")
+    parser.add_argument("--parallel", type=int, help="Preview concurrent requests with kv")
     args = parser.parse_args(argv)
+    if args.action == "kv":
+        if args.target or args.switch_option or args.force or args.once:
+            parser.error("kv only previews cache budgets")
+        if not VLLM_MODELS:
+            parser.error(catalog_error or "No vLLM models")
+        import llm_top_kv
+        return llm_top_kv.report([args.model] if args.model else VLLM_MODELS,
+                                 args.context, args.parallel)
+    if args.context is not None or args.parallel is not None:
+        parser.error("--context and --parallel require kv")
     target = args.switch_option
     if args.action == "switch":
         if target is not None or args.target is None:
@@ -502,13 +609,15 @@ Environment variables:
         target = args.target
     elif args.target is not None:
         parser.error("A target is only allowed with the switch command.")
+    if args.force and target is None:
+        parser.error("--force requires a switch target")
     if args.model and target != "vllm":
         parser.error("--model requires switch vllm")
     if target is not None:
         if args.once:
             parser.error("--once cannot be used with a backend switch.")
         try:
-            return switch_backend(target, args.model)
+            return switch_backend(target, args.model, force=args.force)
         except RuntimeError as error:
             parser.exit(1, f"llm-top: {error}\n")
     try:

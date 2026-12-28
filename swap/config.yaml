@@ -1,0 +1,47 @@
+healthCheckTimeout: 1900
+unloadTimeout: 120
+captureBuffer: 0
+sendLoadingState: false
+models:
+  "nemochonk-nano":
+    name: Mistral 5 Nano
+    cmd: /home/lenovo/projects/llm-top/swap/model nemochonk-nano
+    cmdStop: docker stop -t 25 nemochonk
+    proxy: http://127.0.0.1:18000
+    concurrencyLimit: 64
+    checkEndpoint: /health
+  "qwen4-35b-a3b":
+    name: Qwen4 35B A3B
+    cmd: /home/lenovo/projects/llm-top/swap/model qwen4-35b-a3b
+    cmdStop: docker stop -t 25 pgx-qwen
+    proxy: http://127.0.0.1:18000
+    concurrencyLimit: 64
+    checkEndpoint: /health
+  "qwen4-satellitedown":
+    name: Qwen4 Satellitedown
+    cmd: /home/lenovo/projects/llm-top/swap/model qwen4-satellitedown
+    cmdStop: docker stop -t 25 pgx-qwen
+    proxy: http://127.0.0.1:18000
+    concurrencyLimit: 64
+    checkEndpoint: /health
+  "qwen3.8-nvfp4":
+    name: Qwen3.8 27B
+    cmd: /home/lenovo/projects/llm-top/swap/model qwen3.8-nvfp4
+    cmdStop: docker stop -t 25 pgx-qwen
+    proxy: http://127.0.0.1:18000
+    concurrencyLimit: 64
+    checkEndpoint: /health
+  "qwen3-coder-next":
+    name: Qwen3-Coder-Next 80B
+    cmd: /home/lenovo/projects/llm-top/swap/model qwen3-coder-next
+    cmdStop: docker stop -t 25 pgx-qwen
+    proxy: http://127.0.0.1:18000
+    concurrencyLimit: 64
+    checkEndpoint: /health
+  "muse-glimmer-1.5":
+    name: Muse Glimmer 1.5 30B NVFP4
+    cmd: /home/lenovo/projects/llm-top/swap/model muse-glimmer-1.5
+    cmdStop: docker stop -t 25 pgx-qwen
+    proxy: http://127.0.0.1:18000
+    concurrencyLimit: 64
+    checkEndpoint: /health

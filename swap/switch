@@ -1,0 +1,93 @@
+#!/bin/bash
+set -euo pipefail
+SWAP_DIR=$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)
+MANAGEMENT_DIR=$(dirname "$SWAP_DIR")
+DATA_DIR=${LLM_TOP_VLLM_DATA:-$HOME/vllm}
+cd "$SWAP_DIR"
+force=0
+if [[ ${!#} == --force ]]; then
+ force=1
+ set -- "${@:1:$#-1}"
+fi
+case "${1:-}" in
+ start) (( $# <= 2 )) || exit 2 ;;
+ ollama) (( $# == 1 )) || exit 2 ;;
+ *) exit 2 ;;
+esac
+exec 9>"$MANAGEMENT_DIR/.wechsel.lock"
+flock -n 9 || exit 1
+idle(){
+ curl -fsS --max-time 4 http://127.0.0.1:$1/metrics |
+ awk '/^vllm:num_requests_(running|waiting)[{ ]/{n++;busy+=$2} END{exit !(n>=2 && busy==0)}' ||
+ { echo 'Anfragen aktiv oder Status unbekannt. Wechsel abgebrochen.'; exit 1; }
+}
+if [[ $1 == start ]]; then
+ next=$(mktemp ./next.XXXXXXXX.yaml)
+ trap 'rm -f -- "$next"' EXIT
+ target=$(python3 profile.py "${2:-}" "$next")
+ ./llama-swap -validate -config "$next"
+ source "$MANAGEMENT_DIR/kv-cache.sh"
+ pgx_kv_plan "$target"
+ echo "$target: $kv_context Tokens × $kv_parallel, KV-Cache $((kv_bytes / 1048576)) MiB"
+ if [[ $target == muse-glimmer-1.5 ]]; then
+   python3 "$DATA_DIR/muse-glimmer-1.5/fetch.py" --check
+ fi
+elif [[ $1 == ollama ]]; then
+ sudo -v
+else
+ exit 2
+fi
+selected(){
+ curl -fsS --max-time 3 http://127.0.0.1:8000/v1/models |
+ python3 -c 'import json,sys; sys.exit([x["id"] for x in json.load(sys.stdin)["data"]] != [sys.argv[1]])' "$target"
+}
+if systemctl --user is-active --quiet pgx-swap; then
+ if [[ $1 == start ]] && selected && curl -fsS --max-time 3 http://127.0.0.1:8000/running |
+    python3 -c 'import json,sys; sys.exit(not any(x["model"]==sys.argv[1] and x["state"] in ("starting","ready") for x in json.load(sys.stdin)["running"]))' "$target"; then
+   echo "$target ist bereits ausgewählt."; exit 0
+ fi
+ if (( force )); then
+   echo 'Erzwungener Wechsel. Laufende und wartende Anfragen werden abgebrochen.'
+   systemctl --user stop --no-block pgx-swap
+   # Unblock the proxy if it waits for an in-flight generation.
+   for name in nemochonk pgx-qwen; do
+     if docker ps --format '{{.Names}}' | grep -qx "$name"; then
+       docker stop -t 5 "$name" || ! docker ps --format '{{.Names}}' | grep -qx "$name"
+     fi
+   done
+ else
+   if docker ps --format '{{.Names}}' | grep -Ex 'pgx-qwen|nemochonk'; then idle 18000; fi
+   python3 drain.py
+ fi
+ systemctl --user stop pgx-swap
+fi
+running=$(docker ps --format '{{.Names}}')
+for name in nemochonk vllm pgx-qwen; do
+ if grep -qx "$name" <<< "$running"; then
+   if (( ! force )); then
+     if ss -Hltn 'sport = :18000' | grep -q .; then idle 18000; else idle 8000; fi
+   fi
+   docker stop "$name"
+ fi
+done
+if [[ $1 == ollama ]]; then
+ sudo systemctl start ollama
+ for i in {1..30}; do
+   if curl -fs --max-time 2 http://127.0.0.1:11434/api/tags >/dev/null; then echo 'Ollama bereit'; exit 0; fi
+   sleep 1
+ done
+ exit 1
+fi
+mv -- "$next" active.yaml
+if systemctl is-active --quiet ollama; then
+ if (( ! force )); then echo 'Erst alle Ollama-Anfragen abschließen.'; fi
+ sudo systemctl stop ollama
+fi
+systemctl --user start pgx-swap
+for i in {1..15}; do
+ if selected 2>/dev/null; then
+   echo "Nur $target ist freigegeben. Ladezustand mit llm-top prüfen."; exit 0
+ fi
+ sleep 1
+done
+exit 1

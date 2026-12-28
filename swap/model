@@ -1,0 +1,57 @@
+#!/bin/bash
+set -euo pipefail
+SWAP_DIR=$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)
+MANAGEMENT_DIR=$(dirname "$SWAP_DIR")
+DATA_DIR=${LLM_TOP_VLLM_DATA:-$HOME/vllm}
+name=$1
+source "$MANAGEMENT_DIR/kv-cache.sh"
+pgx_kv_plan "$name"
+image=sha256:4e7e3f07a5375eec055616e994157291656b5f87bbd008ad6d7c248901db4086
+case "$name" in
+ nemochonk-nano)
+   source "$MANAGEMENT_DIR/pause-ollama.sh" 105
+   VARIANT=E MAXLEN="$kv_context" MAXSEQS="$kv_parallel" PORT=18000 MTP=1 WAIT=0 bash "$MANAGEMENT_DIR/mistral5/scripts/start.sh" --kv-cache-memory-bytes "$kv_bytes"
+   while docker exec nemochonk pgrep -f 'vllm serve|/recipe/scripts/serve.sh|VLLM::' >/dev/null; do sleep 3; done
+   if [[ $(docker inspect -f '{{.State.Running}}' nemochonk) == true ]]; then
+     docker stop nemochonk
+     exit 1
+   fi
+   exit 0 ;;
+ qwen4-35b-a3b|qwen4-satellitedown)
+   if [[ $name == qwen4-satellitedown ]]; then
+     dir=$DATA_DIR/qwen4-satellitedown
+     revision=e0eb70d36f6607602cb8c8c709c8edb9ef282dc3
+   else
+     dir=$DATA_DIR/qwen4-nvfp4
+     revision=151b6076f903ebae4044c9298e599ad7f8345619
+   fi
+   test "$(cat "$dir/ready")" = "$revision"
+   args=(--trust-remote-code --disable-flashinfer-autotune --kv-cache-dtype nvfp4
+         --attention-config.indexer_kv_dtype fp8 --tool-call-parser qwen4
+         --reasoning-parser qwen4 --language-model-only
+         --speculative-config '{"method":"mtp","num_speculative_tokens":3,"index_share_for_mtp_iteration":true}')
+   mem=0.75 ;;
+ muse-glimmer-1.5)
+   dir=$DATA_DIR/muse-glimmer-1.5
+   python3 "$dir/fetch.py" --check
+   args=(--tool-call-parser muse_glimmer --reasoning-parser muse_glimmer
+         --language-model-only --disable-flashinfer-autotune)
+   mem=0.70 ;;
+ qwen3-coder-next)
+   dir=$DATA_DIR/qwen3-coder-next
+   test "$(cat "$dir/ready")" = 8ee26a72bc12750dfea53d2c92dd9cf8c6f1856a || { echo 'Coder-Download noch nicht bereit'; exit 1; }
+   args=(--moe-backend marlin --tool-call-parser qwen3_coder)
+   mem=0.70 ;;
+ qwen3.8-nvfp4)
+   dir=$DATA_DIR/qwen38-swap; extra=(-v "$HOME/.cache/huggingface:/root/.cache/huggingface:ro"); model=/root/.cache/huggingface/hub/models--RedHatAI--Qwen3.8-27B-NVFP4/snapshots/e1c2687c627d831da064fc52c589cd5e175bf59a
+   args=(--tool-call-parser qwen3_coder --reasoning-parser qwen3 --language-model-only)
+   mem=0.50 ;;
+ *) exit 2 ;;
+esac
+source "$MANAGEMENT_DIR/pause-ollama.sh" 100
+exec docker run --rm --name pgx-qwen --gpus all --ipc host --network host \
+ "${extra[@]}" -v "$dir/model:/model:ro" -v "$dir/cache:/root/.cache/vllm" \
+ -v "$dir/flashinfer:/root/.cache/flashinfer" -e HF_HUB_OFFLINE=1 -e VLLM_ENGINE_READY_TIMEOUT_S=1800 \
+ "$image" "${model:-/model}" --host 127.0.0.1 --port 18000 --served-model-name "$name" \
+ --enable-prefix-caching --max-model-len "$kv_context" --max-num-seqs "$kv_parallel" \
+ --gpu-memory-utilization "$mem" --kv-cache-memory-bytes "$kv_bytes" --enable-auto-tool-choice "${args[@]}"

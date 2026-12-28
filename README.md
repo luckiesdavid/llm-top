@@ -13,8 +13,8 @@ ln -s ~/projects/llm-top/llm-top.py ~/.local/bin/llm-top
 ```
 
 For the `llm-top` command and the optional GNOME launcher, `~/.local/bin` must
-be in your path. The external scripts used by `switch` must be configured
-separately.
+be in your path. The backend launch scripts are included in this directory;
+`LLM_TOP_SWITCH_DIR` can override their location.
 
 ## Starting
 
@@ -57,9 +57,10 @@ and `high`; the default graph size is **56 × 6** (width × height).
 **Up/Down** navigate, **Enter** activates an item, and **←** or **Esc** closes
 the main menu or returns from the submenu. Backend switches and **Quit** are
 available through that menu. **Ctrl+C** also quits the monitor. Before an
-interactive switch, a confirmation prompt appears. **No** (the default), EOF, or
-**Ctrl+C** at that prompt cancels the switch and keeps the current view. The
-one-shot commands below do not prompt.
+interactive switch, a confirmation overlay appears: **Enter** confirms a normal
+switch, **f** opens a separate force confirmation, and **←** or **Esc** returns
+to the menu. In the force confirmation, **Enter** or **y** confirms the switch;
+**←** or **Esc** cancels it. The one-shot commands below do not prompt.
 
 Graph size and visibility settings last only for the current session. They
 survive backend switches within the same process, but are reset after a restart
@@ -76,25 +77,42 @@ llm-top --switch vllm
 ```
 
 On PGX, press **←** and choose **Switch to vLLM**. Use ↑ or ↓ to select
-one model, press Enter, then confirm with **y**. Esc returns to the main
-menu. The submenu works even when vLLM is already active. The selected
+one model and press **Enter**; the confirmation overlay names the model and
+is confirmed with **Enter** again. **←** or **Esc** returns to the menu.
+The submenu works even when vLLM is already active. The selected
 model starts immediately. The local API lists only that model and rejects
 requests for other model IDs. In OpenCode choose the matching entry.
 
     llm-top switch vllm --model qwen3-coder-next
 
+The CLI reads `~/projects/llm-top/swap/config.yaml` at startup. The monitor
+rereads it each time you open **Switch to vLLM**. Install PyYAML (`python3-yaml`
+on Ubuntu) and set `LLM_TOP_VLLM_CATALOG` to use another catalog. Each entry
+in `models` appears under its optional `name` or its ID. Register a working
+launch profile after installing weights. The menu cannot infer launch options
+from model files. If the catalog is unavailable, the submenu reports the
+problem and still lets you go back.
+
 Without an ID the launcher restores the last selection, initially Mistral.
 Once ready, the monitor reads the selected engine's metrics on port 18000.
 The menu item for Ollama stops the selector and returns to the boot default.
-Finish active requests before switching services.
+The normal vLLM switch refuses to interrupt active requests. For an
+interactive force switch, press **f** in the first confirmation and then
+**Enter** or **y** in the separate warning confirmation. This cancels running
+and queued requests for all clients. To use the CLI instead, pass `--force`.
+The current model stays loaded if already selected.
+
+    llm-top switch vllm --model muse-glimmer-1.5 --force
+    llm-top switch ollama --force
 
 **Warning:** Switching stops the other server. The target is started through
-`~/projects/vllm/run_ollama` or `~/projects/vllm/run_vllm`; the scripts prevent
-concurrent switches and wait for API readiness. For Ollama, `sudo` may display a
-password prompt. The interface therefore releases the terminal beforehand, and
-the switch script runs in the foreground. Afterwards, `llm-top` automatically
-starts the target view without requiring the program to be restarted. If the
-switch fails, the previous view remains open with a visible error message.
+`~/projects/llm-top/run_ollama` or `~/projects/llm-top/run_vllm`; the scripts
+prevent concurrent switches and wait for API readiness. For Ollama, `sudo` may
+display a password prompt. The interface therefore releases the terminal
+beforehand, and the switch script runs in the foreground. Afterwards, `llm-top`
+automatically starts the target view without requiring the program to be
+restarted. If the switch fails, the previous view remains open with a visible
+error message. By default, the scripts are next to `llm-top.py`;
 `LLM_TOP_SWITCH_DIR` can override the switch-script directory.
 
 The one-shot `switch` and `--switch` commands perform only the switch and then
@@ -116,7 +134,92 @@ forwards arguments. Quit with **Quit** in the menu or **Ctrl+C**.
 | `llm_top_vllm.py` | vLLM Prometheus parsing, rates, and aggregated table |
 | `llm-top.sh` | Terminal launcher |
 | `llm-top.desktop` | Application menu entry |
-| `tests/test_llm_top.py` | Parser, rate, keyboard-control, and switch tests |
+| `run_ollama` | Switch back to Ollama |
+| `run_vllm` | Start the selected vLLM profile |
+| `run_qwen4` | Standalone Qwen4 NVFP4 launcher |
+| `mistral-start.sh` | Mistral startup helper |
+| `mistral-status.sh` | Mistral download and API status |
+| `pause-ollama.sh` | Memory check before stopping Ollama |
+| `vllm-start.sh` | Common launcher for the compatibility links |
+| `swap/` | Catalog, launch profiles, switching, and drain checks |
+| `llm_top_kv.py` | KV memory estimates and command-line preview |
+| `kv-cache.yaml` | KV defaults, model paths, and measured samples |
+| `kv-cache.sh` | Shell interface shared by the launchers |
+| `tests/test_llm_top.py` | Parser, keyboard-control, and switch tests |
+| `tests/test_kv.py` | KV planner tests |
+
+## vLLM KV cache planning
+
+    llm-top kv
+    llm-top kv --model qwen4-35b-a3b --context 65536 --parallel 2
+
+The command reads `kv-cache.yaml` and prints the planned context, parallel
+requests, and KV cache size. It does not load weights or change a service.
+`LLM_TOP_VLLM_DATA` selects the model data root (default `~/vllm`).
+
+    ~/projects/llm-top/
+    ├── kv-cache.yaml       defaults, overrides and measured samples
+    ├── kv-cache.sh         shell interface shared by the launchers
+    ├── llm_top_kv.py       memory estimates, validation and preview
+    ├── vllm-start.sh       common launcher for run_vllm/run_ollama
+    └── swap/
+        └── switch          checks the plan before stopping the model
+    ~/vllm/                   model data; override with LLM_TOP_VLLM_DATA
+    └── <id>/model/config.json
+
+A new standard BF16/FP16 attention model normally uses
+`~/vllm/<id>/model/config.json`. Relative `config` paths are resolved below
+`LLM_TOP_VLLM_DATA` (default `~/vllm`). Set `config` for other paths.
+
+### How the planner calculates KV memory
+
+`llm_top_kv.py` reads the text model configuration. A shared context default
+is capped at `max_position_embeddings`. Explicit requests above that limit
+fail validation. Each slot represents one concurrent request.
+
+    bytes per slot = 2 × KV heads × head dimension × bytes per element
+                     × sum of retained tokens across attention layers
+
+The factor 2 counts keys and values. Full attention retains the context
+length. Sliding attention counts the smaller of the context length and
+`sliding_window + 8192` for prefill. Linear attention contributes no
+per-token KV storage. Missing layer types default to full attention.
+
+The default is 2 bytes per element for BF16 or FP16. A compressed-tensors
+checkpoint with a floating-point 8-bit `kv_cache_scheme` selects 1 byte
+for FP8. An explicit `kv_bytes` takes precedence. Check the actual cache
+dtype separately from the weight precision.
+
+For special layouts a measured `sample` replaces the layer calculation.
+The planner rounds the following result up to a whole byte per slot.
+
+    bytes per slot = sample.gib × 2^30 × context / sample.tokens
+
+Both sample values are totals from the same whole-engine run. In particular,
+`sample.tokens` is the total KV capacity across all slots, not a per-slot
+value. Their quotient is bytes per token; `parallel` is applied only in step
+3 below. Mistral and Qwen4 use samples. Satellitedown shares Qwen4's sample.
+Recheck these estimates after changes to context, MTP, precision or vLLM.
+
+1. Add `reserve_percent` (default 25%) per slot and round up to whole bytes.
+2. Add 128 MiB per slot for models with linear attention or a sample.
+3. Multiply by `parallel` and round up to a multiple of 256 MiB.
+4. Reject budgets above `ceiling_gib` (default 48 GiB for KV alone).
+
+### Qwen3.8 27B example
+
+    llm-top kv --model qwen3.8-nvfp4 --context 131072 --parallel 4
+
+    2 × 4 KV heads × 256 × 1 byte × 16 full layers × 131072 = 4 GiB/slot
+    (4 GiB × 1.25 + 128 MiB) × 4 slots = 20.50 GiB KV
+
+The preview and formula were checked on 2026-12-27. Four simultaneous
+full contexts remain untested. See `~/projects/vllm/README.md` for
+runtime checks and the other model profiles.
+
+The llama-swap executable and the Mistral runtime recipe are external
+runtime dependencies. Model data remains outside Git; this documentation
+change does not install, start, or restart either backend.
 
 Ollama continues to show slots and individual requests from logs. vLLM continues
 to show only aggregated `/metrics` values; no request or slot IDs are invented.
@@ -204,6 +307,26 @@ The following files are tracked in Git.
 ├── llm_top_common.py
 ├── llm_top_ollama.py
 ├── llm_top_vllm.py
+├── kv-cache.sh
+├── kv-cache.yaml
+├── llm_top_kv.py
+├── mistral-start.sh
+├── mistral-status.sh
+├── pause-ollama.sh
+├── vllm-start.sh
+├── run_qwen4
+├── run_ollama          → vllm-start.sh
+├── run_vllm            → vllm-start.sh
+├── swap/
+│   ├── config.yaml
+│   ├── drain.py
+│   ├── model
+│   ├── profile.py
+│   └── switch
 └── tests/
+    ├── test_kv.py
     └── test_llm_top.py
 ```
+
+The historical `~/projects/vllm/run_vllm` and `run_ollama` paths remain
+compatibility symlinks to the same launchers. Model data remains external.

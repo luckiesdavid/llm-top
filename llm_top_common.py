@@ -871,7 +871,8 @@ _service_status = {"time": 0.0, "value": None}
 
 def _wechsel_lock_active():
     """Check whether a vLLM start script is blocking a model switch."""
-    path = os.path.expanduser("~/vllm/.wechsel.lock")
+    path = os.path.join(os.path.dirname(os.path.realpath(__file__)),
+                        ".wechsel.lock")
     if not os.path.exists(path):
         return False
     try:

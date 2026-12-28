@@ -1,8 +1,10 @@
 import copy
 import importlib.util
 import io
+import json
 import pathlib
 import sys
+import tempfile
 import time
 import unittest
 from collections import deque
@@ -1434,7 +1436,7 @@ class InteractiveSwitchTests(unittest.TestCase):
         backend.name = "ollama"
         backend.failed = False
         terminal = mock.MagicMock()
-        keys = ["\x1b[D", "\x1b[B", "\x1b[B", "\x1b[B", "\r"]
+        keys = ["\x1b[D", "\x1b[A", "\r"]
         with mock.patch.object(main, "TerminalInput", return_value=terminal), \
                 mock.patch.object(main, "read_key", side_effect=keys), \
                 mock.patch.object(main.common, "write_frame"), \
@@ -1444,12 +1446,172 @@ class InteractiveSwitchTests(unittest.TestCase):
         backend.close.assert_called_once_with()
         terminal.close.assert_called_once_with()
 
+    def assert_confirmation_bold(self, write_frame, marker):
+        """Every non-empty line of the confirmation frame must be bold."""
+        confirm = next(
+            "\n".join(call.args[0]) for call in write_frame.call_args_list
+            if marker in common.ANSI_ESCAPE.sub(
+                "", "\n".join(call.args[0])
+            )
+        )
+        self.assertTrue(all(
+            common.BOLD in line for line in confirm.splitlines() if line
+        ))
+
+    def test_menu_switch_asks_for_enter_confirmation(self):
+        backend = mock.Mock()
+        backend.name = "vllm"
+        backend.monitor = mock.Mock(url="http://remote:9000", error=None, swap_status="")
+        backend.failed = False
+        terminal = mock.MagicMock()
+        # Open the menu, move to "Switch to Ollama", confirm with Enter.
+        keys = ["\x1b[D", "\x1b[A", "\r", "\r"]
+        with mock.patch.object(main, "TerminalInput", return_value=terminal), \
+                mock.patch.object(main, "read_key", side_effect=keys), \
+                mock.patch.object(main.common, "write_frame") as write_frame, \
+                mock.patch.object(main.sys, "stdout", new=io.StringIO()):
+            result = main.run(backend, interactive=True)
+        self.assertIsInstance(result, main.SwitchRequest)
+        self.assertEqual((result.target, result.model), ("ollama", None))
+        frames = [common.ANSI_ESCAPE.sub("", "\n".join(call.args[0]))
+                  for call in write_frame.call_args_list]
+        self.assertTrue(any("Switch to Ollama?" in frame for frame in frames))
+        self.assertTrue(any("Enter confirm" in frame for frame in frames))
+        self.assertTrue(any("f force" in frame for frame in frames))
+        self.assertFalse(result.force)
+        self.assert_confirmation_bold(write_frame, "Switch to Ollama?")
+        backend.close.assert_called_once_with()
+        terminal.close.assert_called_once_with()
+
+    def test_menu_switch_force_requires_separate_confirmation(self):
+        backend = mock.Mock()
+        backend.name = "vllm"
+        backend.monitor = mock.Mock(url="http://remote:9000", error=None, swap_status="")
+        backend.failed = False
+        terminal = mock.MagicMock()
+        # Select Ollama, choose force with f, then confirm the warning with Enter.
+        keys = ["\x1b[D", "\x1b[A", "\r", "f", "\r"]
+        with mock.patch.object(main, "TerminalInput", return_value=terminal), \
+                mock.patch.object(main, "read_key", side_effect=keys), \
+                mock.patch.object(main.common, "write_frame") as write_frame, \
+                mock.patch.object(main.sys, "stdout", new=io.StringIO()):
+            result = main.run(backend, interactive=True)
+        self.assertIsInstance(result, main.SwitchRequest)
+        self.assertEqual((result.target, result.model), ("ollama", None))
+        self.assertTrue(result.force)
+        frames = [common.ANSI_ESCAPE.sub("", "\n".join(call.args[0]))
+                  for call in write_frame.call_args_list]
+        force_frame = next(frame for frame in frames if "Force switch to Ollama?" in frame)
+        self.assertIn("Running and queued requests will be cancelled.", force_frame)
+        self.assertIn("Enter/y confirm force", force_frame)
+        self.assert_confirmation_bold(write_frame, "Force switch to Ollama?")
+
+    def test_force_confirmation_escape_cancels_switch(self):
+        backend = mock.Mock()
+        backend.name = "vllm"
+        backend.monitor = mock.Mock(url="http://remote:9000", error=None, swap_status="")
+        backend.failed = False
+        terminal = mock.MagicMock()
+        # Choosing force and then Escape must not return a switch request.
+        keys = ["\x1b[D", "\x1b[A", "\r", "f", "\x1b", KeyboardInterrupt()]
+        with mock.patch.object(main, "TerminalInput", return_value=terminal), \
+                mock.patch.object(main, "read_key", side_effect=keys), \
+                mock.patch.object(main.common, "write_frame") as write_frame, \
+                mock.patch.object(main.sys, "stdout", new=io.StringIO()):
+            result = main.run(backend, interactive=True)
+        self.assertEqual(result, 0)
+        frames = [common.ANSI_ESCAPE.sub("", "\n".join(call.args[0]))
+                  for call in write_frame.call_args_list]
+        self.assertTrue(any("Force switch to Ollama?" in frame for frame in frames))
+        self.assertTrue(frames[-1].startswith("Menu"))
+
+    def test_switch_confirmation_left_arrow_returns_to_menu(self):
+        backend = mock.Mock()
+        backend.name = "vllm"
+        backend.monitor = mock.Mock(url="http://remote:9000", error=None, swap_status="")
+        backend.failed = False
+        terminal = mock.MagicMock()
+        # Open the confirmation for "Switch to Ollama", go back with the
+        # left arrow; the menu stays open and Ctrl+C quits without a switch.
+        keys = ["\x1b[D", "\x1b[A", "\r", "\x1b[D", KeyboardInterrupt()]
+        with mock.patch.object(main, "TerminalInput", return_value=terminal), \
+                mock.patch.object(main, "read_key", side_effect=keys), \
+                mock.patch.object(main.common, "write_frame") as write_frame, \
+                mock.patch.object(main.sys, "stdout", new=io.StringIO()):
+            result = main.run(backend, interactive=True)
+        self.assertEqual(result, 0)
+        frames = [common.ANSI_ESCAPE.sub("", "\n".join(call.args[0]))
+                  for call in write_frame.call_args_list]
+        self.assertTrue(any("Switch to Ollama?" in frame for frame in frames))
+        self.assertTrue(frames[-1].startswith("Menu"))
+        self.assert_confirmation_bold(write_frame, "Switch to Ollama?")
+
+    def test_model_menu_switch_asks_for_enter_confirmation(self):
+        backend = mock.Mock()
+        backend.name = "vllm"
+        backend.monitor = mock.Mock(url="http://remote:9000", error=None, swap_status="")
+        backend.failed = False
+        terminal = mock.MagicMock()
+        # Open "Switch to vLLM" and confirm the first catalog model with
+        # Enter; the overlay names the model and explains the API restriction.
+        keys = ["\x1b[D", "\r", "\r", "\r"]
+        with mock.patch.object(main, "TerminalInput", return_value=terminal), \
+                mock.patch.object(main, "read_key", side_effect=keys), \
+                mock.patch.object(main, "refresh_models"), \
+                mock.patch.dict(main.VLLM_MODELS, {"fresh": "Fresh Model"}, clear=True), \
+                mock.patch.dict(
+                    main.MENUS,
+                    {"model_menu": (("fresh", "Fresh Model"), ("back", "Back"))},
+                ), \
+                mock.patch.object(main.common, "write_frame") as write_frame, \
+                mock.patch.object(main.sys, "stdout", new=io.StringIO()):
+            result = main.run(backend, interactive=True)
+        self.assertIsInstance(result, main.SwitchRequest)
+        self.assertEqual((result.target, result.model), ("vllm", "fresh"))
+        frames = [common.ANSI_ESCAPE.sub("", "\n".join(call.args[0]))
+                  for call in write_frame.call_args_list]
+        self.assertTrue(any("Switch to Fresh Model?" in frame for frame in frames))
+        self.assertTrue(any(
+            "Only the selected model will be available via the API." in frame
+            for frame in frames
+        ))
+        self.assert_confirmation_bold(write_frame, "Switch to Fresh Model?")
+        self.assertFalse(result.force)
+
+    def test_model_menu_force_preserves_model_and_requires_confirmation(self):
+        backend = mock.Mock()
+        backend.name = "vllm"
+        backend.monitor = mock.Mock(url="http://remote:9000", error=None, swap_status="")
+        backend.failed = False
+        terminal = mock.MagicMock()
+        keys = ["\x1b[D", "\r", "\r", "f", "y"]
+        with mock.patch.object(main, "TerminalInput", return_value=terminal), \
+                mock.patch.object(main, "read_key", side_effect=keys), \
+                mock.patch.object(main, "refresh_models"), \
+                mock.patch.dict(main.VLLM_MODELS, {"fresh": "Fresh Model"}, clear=True), \
+                mock.patch.dict(
+                    main.MENUS,
+                    {"model_menu": (("fresh", "Fresh Model"), ("back", "Back"))},
+                ), \
+                mock.patch.object(main.common, "write_frame") as write_frame, \
+                mock.patch.object(main.sys, "stdout", new=io.StringIO()):
+            result = main.run(backend, interactive=True)
+        self.assertIsInstance(result, main.SwitchRequest)
+        self.assertEqual((result.target, result.model), ("vllm", "fresh"))
+        self.assertTrue(result.force)
+        frames = [common.ANSI_ESCAPE.sub("", "\n".join(call.args[0]))
+                  for call in write_frame.call_args_list]
+        self.assertTrue(any("Force switch to Fresh Model?" in frame for frame in frames))
+        self.assertTrue(any(
+            "Only the selected model will be available via the API." in frame
+            for frame in frames
+        ))
+
     def test_successful_interactive_switch_restarts_target_view(self):
         with mock.patch.object(main, "make_backend") as make, \
                 mock.patch.object(
                     main, "run", side_effect=[main.SwitchRequest("ollama"), 0]
                 ) as run, \
-                mock.patch.object(main, "confirm_switch", return_value=True) as confirm, \
                 mock.patch.object(main, "switch_backend", return_value=0) as switch, \
                 mock.patch.object(main.sys, "stdout", new=io.StringIO()):
             result = main.run_monitor("vllm", "http://vllm")
@@ -1458,16 +1620,33 @@ class InteractiveSwitchTests(unittest.TestCase):
             make.call_args_list,
             [mock.call("vllm", "http://vllm"), mock.call("ollama", "http://vllm")],
         )
-        confirm.assert_called_once_with("ollama")
         switch.assert_called_once_with("ollama")
         self.assertEqual(run.call_args_list[1].kwargs["notice"], "Backend ollama active")
+
+    def test_forced_interactive_switch_passes_force_to_script(self):
+        with mock.patch.object(main, "make_backend") as make, \
+                mock.patch.object(
+                    main, "run",
+                    side_effect=[
+                        main.SwitchRequest("vllm", "fresh", force=True),
+                        0,
+                    ],
+                ), \
+                mock.patch.object(main, "switch_backend", return_value=0) as switch, \
+                mock.patch.object(main.sys, "stdout", new=io.StringIO()):
+            result = main.run_monitor("vllm", "http://vllm")
+        self.assertEqual(result, 0)
+        switch.assert_called_once_with("vllm", "fresh", force=True)
+        self.assertEqual(
+            make.call_args_list,
+            [mock.call("vllm", "http://vllm"), mock.call("vllm", "http://vllm")],
+        )
 
     def test_failed_interactive_switch_keeps_current_view(self):
         with mock.patch.object(main, "make_backend") as make, \
                 mock.patch.object(
                     main, "run", side_effect=[main.SwitchRequest("ollama"), 0]
                 ) as run, \
-                mock.patch.object(main, "confirm_switch", return_value=True), \
                 mock.patch.object(
                     main, "switch_backend", side_effect=RuntimeError("Lock active")
                 ), \
@@ -1480,29 +1659,11 @@ class InteractiveSwitchTests(unittest.TestCase):
         )
         self.assertIn("Lock active", run.call_args_list[1].kwargs["notice"])
 
-    def test_declined_interactive_switch_keeps_current_view(self):
-        with mock.patch.object(main, "make_backend") as make, \
-                mock.patch.object(
-                    main, "run", side_effect=[main.SwitchRequest("ollama"), 0]
-                ) as run, \
-                mock.patch.object(main, "confirm_switch", return_value=False), \
-                mock.patch.object(main, "switch_backend") as switch, \
-                mock.patch.object(main.sys, "stdout", new=io.StringIO()):
-            result = main.run_monitor("vllm", "http://vllm")
-        self.assertEqual(result, 0)
-        self.assertEqual(
-            make.call_args_list,
-            [mock.call("vllm", "http://vllm"), mock.call("vllm", "http://vllm")],
-        )
-        switch.assert_not_called()
-        self.assertIn("cancelled", run.call_args_list[1].kwargs["notice"])
-
-    def test_switch_confirmation_accepts_only_yes(self):
-        for answer, expected in (("y", True), ("YES", True), ("n", False), ("", False)):
-            with mock.patch("builtins.input", return_value=answer):
-                self.assertEqual(main.confirm_switch("ollama"), expected)
-        with mock.patch("builtins.input", side_effect=EOFError):
-            self.assertFalse(main.confirm_switch("ollama"))
+    def test_force_requires_switch(self):
+        with mock.patch.object(main.sys, "stderr", new=io.StringIO()), \
+                self.assertRaises(SystemExit) as error:
+            main.main(["--force"])
+        self.assertEqual(error.exception.code, 2)
 
     def test_terminal_input_restores_saved_settings(self):
         terminal = main.TerminalInput()
@@ -1691,7 +1852,6 @@ class MenuTests(unittest.TestCase):
                     main, "run",
                     side_effect=[main.SwitchRequest("ollama"), 0],
                 ), \
-                mock.patch.object(main, "confirm_switch", return_value=True), \
                 mock.patch.object(main, "switch_backend", return_value=0), \
                 mock.patch.object(main.sys, "stdout", new=io.StringIO()):
             result = main.run_monitor("vllm", "http://vllm")
@@ -1763,24 +1923,81 @@ class SwapMonitorTests(unittest.TestCase):
 
 
 class ModelMenuTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.catalog = pathlib.Path(directory.name) / "config.yaml"
+        self.catalog.write_text(json.dumps({"models": {key: {} for key in (
+            "nemochonk-nano", "qwen4-35b-a3b", "qwen4-satellitedown",
+            "qwen3.8-nvfp4", "qwen3-coder-next")}}))
+        patch = mock.patch.object(main, "CATALOG", self.catalog)
+        self.addCleanup(main.refresh_models)
+        patch.start()
+        self.addCleanup(patch.stop)
+        main.refresh_models()
+
     def choose(self, backend_name, keys):
         backend = mock.Mock()
         backend.name = backend_name
         backend.monitor.models = ["qwen4-satellitedown"] if backend_name == "vllm" else []
+        backend.failed = False
         with mock.patch.object(main, "TerminalInput"), \
                 mock.patch.object(main, "read_key", side_effect=keys), \
-                mock.patch.object(main.common, "write_frame"), \
-                mock.patch.object(main, "stdout_isatty", return_value=False):
-            return main.run(backend, interactive=True)
+                mock.patch.object(main.common, "write_frame") as write_frame, \
+                mock.patch.object(main, "stdout_isatty", return_value=False), \
+                mock.patch.object(main.sys, "stdout", new=io.StringIO()):
+            result = main.run(backend, interactive=True)
+        return result, write_frame
+
+    def test_reopen_reads_new_profiles_and_removes_old_ones(self):
+        self.catalog.write_text("models:\n  fresh: {name: New model}\n  other: {}")
+        result, _ = self.choose("vllm", ["\x1b[D", "\r", "\r", "\r"])
+        self.assertEqual(result.model, "fresh")
+        self.assertEqual(main.VLLM_MODELS, {"fresh": "New model", "other": "other"})
+
+    def test_missing_or_invalid_catalog_leaves_back_available(self):
+        self.catalog.unlink()
+        for content in (None, "models: [", "models: []"):
+            if content:
+                self.catalog.write_text(content)
+            main.refresh_models()
+            self.assertTrue(main.catalog_error)
+            self.assertEqual(main.MENUS["model_menu"], (("back", "Back"),))
+
+    def test_back_returns_to_main_menu_without_switch_request(self):
+        result, write_frame = self.choose(
+            "vllm",
+            ["\x1b[D", "\r"] + ["\x1b[B"] * 3 + ["\r", KeyboardInterrupt()],
+        )
+        self.assertEqual(result, 0)
+        frames = [common.ANSI_ESCAPE.sub("", "\n".join(call.args[0]))
+                  for call in write_frame.call_args_list]
+        self.assertTrue(frames[-1].startswith("Menu"))
+        self.assertNotIsInstance(result, main.SwitchRequest)
 
     def test_from_ollama(self):
-        result = self.choose("ollama", ["\x1b[D", "\x1b[B", "\r", "\x1b[B", "\r"])
+        result, _ = self.choose(
+            "ollama", ["\x1b[D", "\x1b[B", "\r", "\x1b[B", "\r", "\r"]
+        )
         self.assertEqual((result.target, result.model), ("vllm", "qwen4-35b-a3b"))
 
     def test_from_vllm_with_escape_and_reopen(self):
-        keys = ["\x1b[D", "\r", "\x1b", "\r", "\x1b[B", "\r"]
-        result = self.choose("vllm", keys)
+        keys = ["\x1b[D", "\r", "\x1b", "\r", "\x1b[B", "\r", "\r"]
+        result, _ = self.choose("vllm", keys)
         self.assertEqual((result.target, result.model), ("vllm", "qwen3.8-nvfp4"))
+
+    def test_force_switch_arguments(self):
+        with mock.patch.object(main, "SWITCH_DIR", "/switch"), \
+                mock.patch.object(main.os.path, "isfile", return_value=True), \
+                mock.patch.object(main.os, "access", return_value=True), \
+                mock.patch.object(main.subprocess, "run") as run:
+            run.return_value.returncode = 0
+            main.main(["switch", "vllm", "--model", "qwen3-coder-next", "--force"])
+            main.main(["--switch", "ollama", "--force"])
+        self.assertEqual(run.call_args_list, [
+            mock.call(["/switch/run_vllm", "qwen3-coder-next", "--force"], check=False),
+            mock.call(["/switch/run_ollama", "--force"], check=False),
+        ])
 
     def test_model_selection_passes_id_to_script(self):
         with mock.patch.object(main, "SWITCH_DIR", "/switch"), \
@@ -1790,6 +2007,7 @@ class ModelMenuTests(unittest.TestCase):
             run.return_value.returncode = 0
             main.main(["switch", "vllm", "--model", "qwen3-coder-next"])
         run.assert_called_once_with(["/switch/run_vllm", "qwen3-coder-next"], check=False)
+
 
 
 if __name__ == "__main__":
